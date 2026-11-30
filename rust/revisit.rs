@@ -317,20 +317,21 @@ impl RunAccumulator for UnionState16 {
     #[inline(always)]
     fn observe(&mut self, segment: u32) {
         let segment = segment as u16;
+        let stop = segment + 1;
         let last = self.last_stop;
-        let unseen = last == 0;
-        let gap = if unseen {
-            0
-        } else {
-            segment.saturating_sub(last)
-        };
-        if unseen {
-            self.first_start = segment;
+        if last == stop {
+            return;
         }
-        self.gap_sum += gap;
-        self.max_gap = self.max_gap.max(gap);
-        self.run_count += u16::from(unseen || gap != 0);
-        self.last_stop = segment + 1;
+        if last == 0 {
+            self.first_start = segment;
+            self.run_count = 1;
+        } else if last < segment {
+            let gap = segment - last;
+            self.gap_sum += gap;
+            self.max_gap = self.max_gap.max(gap);
+            self.run_count += 1;
+        }
+        self.last_stop = stop;
     }
 
     #[inline(always)]
@@ -392,20 +393,21 @@ impl RunAccumulator for UnionState32 {
 
     #[inline(always)]
     fn observe(&mut self, segment: u32) {
+        let stop = segment + 1;
         let last = self.last_stop;
-        let unseen = last == 0;
-        let gap = if unseen {
-            0
-        } else {
-            segment.saturating_sub(last)
-        };
-        if unseen {
-            self.first_start = segment;
+        if last == stop {
+            return;
         }
-        self.gap_sum += gap;
-        self.max_gap = self.max_gap.max(gap);
-        self.run_count += u32::from(unseen || gap != 0);
-        self.last_stop = segment + 1;
+        if last == 0 {
+            self.first_start = segment;
+            self.run_count = 1;
+        } else if last < segment {
+            let gap = segment - last;
+            self.gap_sum += gap;
+            self.max_gap = self.max_gap.max(gap);
+            self.run_count += 1;
+        }
+        self.last_stop = stop;
     }
 
     #[inline(always)]
@@ -713,14 +715,16 @@ fn observe_all<S: RunAccumulator>(
     states: &mut [S],
     resolution: u8,
 ) -> NativeResult<()> {
+    let limit = states.len() as u64;
     for segment in segments {
-        for cells in sources.segment_slices(segment) {
-            for &cell in cells {
-                let index = usize::try_from(cell).ok();
-                let Some(state) = index.and_then(|index| states.get_mut(index)) else {
+        let bin = segment as u32;
+        for (&cells, &offsets) in sources.cell_arrays.iter().zip(sources.offset_arrays) {
+            let slice = &cells[offsets[segment] as usize..offsets[segment + 1] as usize];
+            for &cell in slice {
+                if cell >= limit {
                     return Err(invalid_source_cell(cell, resolution));
-                };
-                state.observe(segment as u32);
+                }
+                states[cell as usize].observe(bin);
             }
         }
     }
