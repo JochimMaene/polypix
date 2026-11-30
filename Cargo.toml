@@ -9,7 +9,6 @@ repository = "https://github.com/JochimMaene/polypix"
 license = "Apache-2.0"
 publish = false
 include = [
-  "/build.rs",
   "/Cargo.lock",
   "/Cargo.toml",
   "/CHANGELOG.md",

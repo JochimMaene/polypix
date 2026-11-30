@@ -1403,7 +1403,6 @@ class PolypixTests(unittest.TestCase):
                 "cover_polygon",
                 "cover_sweep",
                 "revisit",
-                "revisit_sweep",
             ],
         )
         for name in [

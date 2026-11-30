@@ -1,7 +1,7 @@
 use numpy::ndarray::{Array2, Array3, Dimension};
 use numpy::{
     Element, IntoPyArray, PyArray1, PyArray2, PyArray3, PyArrayMethods, PyReadonlyArray,
-    PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3, PyUntypedArrayMethods,
+    PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
 };
 use pyo3::exceptions::{PyMemoryError, PyValueError};
 use pyo3::prelude::*;
@@ -393,42 +393,14 @@ fn _revisit_stats<'py>(
     let stats = py
         .detach(|| revisit::revisit_stats(&cells, &offsets, resolution, minimum_sources))
         .map_err(native_error)?;
-    Ok(python_stats(py, stats))
-}
-
-fn python_stats<'py>(py: Python<'py>, stats: revisit::RevisitStats) -> PyRevisitStats<'py> {
-    (
+    Ok((
         readonly_vec(stats.cells, py),
         readonly_vec(stats.run_counts, py),
         readonly_vec(stats.internal_gap_steps_sum, py),
         readonly_vec(stats.maximum_internal_gap_steps, py),
         readonly_vec(stats.first_start, py),
         readonly_vec(stats.last_stop, py),
-    )
-}
-
-#[pyfunction(signature = (left_edge_xyz, right_edge_xyz, resolution, threads=None))]
-fn _revisit_sweep<'py>(
-    py: Python<'py>,
-    left_edge_xyz: PyReadonlyArray3<'py, f64>,
-    right_edge_xyz: PyReadonlyArray3<'py, f64>,
-    resolution: u8,
-    threads: Option<usize>,
-) -> PyResult<PyRevisitStats<'py>> {
-    validate_resolution(resolution)?;
-    let dims = left_edge_xyz.shape();
-    if dims != right_edge_xyz.shape() || dims[1] == 0 || dims[2] != 3 {
-        return Err(PyValueError::new_err(
-            "Expected aligned (samples, sources, 3) sweep edges with at least one source.",
-        ));
-    }
-    let (samples, sources) = (dims[0], dims[1]);
-    let left = slice(&left_edge_xyz, "left_edge_xyz")?;
-    let right = slice(&right_edge_xyz, "right_edge_xyz")?;
-    let stats = py
-        .detach(|| revisit::revisit_sweep(left, right, samples, sources, resolution, threads))
-        .map_err(native_error)?;
-    Ok(python_stats(py, stats))
+    ))
 }
 
 #[pyfunction(signature = (left_edge_xyz, right_edge_xyz, resolution, candidate_cells=None, restrict_output=true, threads=None, overlap=false))]
@@ -572,7 +544,6 @@ fn _core(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(_count_caps_per_cell, module)?)?;
     module.add_function(wrap_pyfunction!(_count_coverage_per_cell, module)?)?;
     module.add_function(wrap_pyfunction!(_revisit_stats, module)?)?;
-    module.add_function(wrap_pyfunction!(_revisit_sweep, module)?)?;
     module.add_function(wrap_pyfunction!(_sum_coverage_per_cell, module)?)?;
     module.add_function(wrap_pyfunction!(_validate_coverage, module)?)?;
     module.add_function(wrap_pyfunction!(_prepare_polygon, module)?)?;

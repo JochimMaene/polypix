@@ -141,8 +141,8 @@ pub(crate) fn convex_quad_edges(vertices: &mut [Vec3; 4]) -> Option<([Vec3; 4], 
         return None;
     }
     let mut normals = raw.map(|edge| {
-        let inverse_length = norm(edge).recip();
-        edge.map(|component| component * inverse_length)
+        let length = norm(edge);
+        edge.map(|component| component / length)
     });
     if turns[0] < 0.0 {
         reverse_winding(vertices, &mut normals);

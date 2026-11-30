@@ -6,22 +6,13 @@ omitted.
 
 ## Unreleased
 
-### Features
-
-- `revisit_sweep()` computes center-sampled visits and gaps directly from
-  aligned swath edges, keeping intermediate coverage in time blocks.
-
 ### Performance
 
-- `revisit()` and `revisit_sweep()` use compact 16-bit SoA revisit state with
-  AVX2 run updates, parallel monoid merges on compact grids, and band-replayed
-  time blocks on larger grids (such as resolutions 8 and 9).
+- `revisit()` uses compact 16-bit union accumulators with parallel monoid
+  merges on compact grids.
 - Dense and regional `cover_cap(..., reduce=Count())` batches use 32-bit
-  difference grids, AVX-512 / AVX2+FMA batched ring scans (extending through
-  resolution 8 and seam-crossing caps), and L2-resident band tiling at
-  resolution 8. On the 657,031-cap Starlink workload, counting runs ~1.35×
-  faster at resolution 6, ~1.53× faster at resolution 7, ~2.80× faster at
-  resolution 8, and ~1.45× faster for the Germany resolution-9 selection.
+  difference grids and AVX2+FMA batched ring scans (including seam-crossing
+  caps) and regional cap culling.
 - On eight logical CPUs, covering the three 14-day Sentinel-2 swaths took
   about 7% less time than in v1.1.0 when both builds used the same scheduling.
   The example also runs the three calls concurrently, bringing its coverage

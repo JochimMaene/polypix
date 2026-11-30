@@ -27,8 +27,7 @@ mod shape;
 
 pub(crate) use cover::{
     cell_neighbors, cells_at, centers, corners, count_caps_per_cell, cover, cover_caps,
-    cover_prepared_regions, cover_sweep, prepare_region_polygon, visit_sweep_runs,
-    PreparedRegionPolygon,
+    cover_prepared_regions, cover_sweep, prepare_region_polygon, PreparedRegionPolygon,
 };
 pub(crate) use grid::{
     invalid_cell_message, raw_cell_count, validate_cell_range, validate_coverage_arrays,
