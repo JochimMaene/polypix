@@ -5,7 +5,7 @@
 //! in.
 
 use std::borrow::Borrow;
-use std::ops::Range;
+use std::ops::{AddAssign, Range, SubAssign};
 
 use rayon::prelude::*;
 
@@ -759,7 +759,7 @@ pub(crate) fn cover_caps(
     )
 }
 
-pub(super) fn zeroed_cap_deltas(cell_count: usize) -> NativeResult<Vec<i64>> {
+pub(super) fn zeroed_cap_deltas<T: Copy>(cell_count: usize, zero: T) -> NativeResult<Vec<T>> {
     let length = cell_count.checked_add(1).ok_or_else(|| {
         NativeError::out_of_memory("Dense cap-count result is too large to fit in memory.")
     })?;
@@ -767,18 +767,87 @@ pub(super) fn zeroed_cap_deltas(cell_count: usize) -> NativeResult<Vec<i64>> {
     deltas.try_reserve_exact(length).map_err(|_| {
         NativeError::out_of_memory("Dense cap-count result is too large to fit in memory.")
     })?;
-    deltas.resize(length, 0_i64);
+    deltas.resize(length, zero);
     Ok(deltas)
 }
 
-pub(super) fn add_cap_deltas(deltas: &mut [i64], cap: &Cap, resolution: u8) {
+pub(super) fn add_cap_deltas<T: AddAssign<T> + SubAssign<T> + From<i8>>(
+    deltas: &mut [T],
+    cap: &Cap,
+    resolution: u8,
+) {
     visit_cap_ranges(cap, resolution, |cells| {
-        deltas[cells.start as usize] += 1;
-        deltas[cells.end as usize] -= 1;
+        deltas[cells.start as usize] += T::from(1);
+        deltas[cells.end as usize] -= T::from(1);
     });
 }
 
-const MAX_DELTA_ENTRIES: usize = (8 << 20) / size_of::<i64>();
+const MAX_DELTA_ENTRIES_I32: usize = (16 << 20) / size_of::<i32>();
+
+/// Bit i is set when cap i needs the full geometry or input validation.
+/// De-interleaving into 32-wide arrays lets the compiler emit wide FMA SIMD.
+#[allow(
+    clippy::manual_range_contains,
+    reason = "Bitwise comparisons let the compiler test cap axes in parallel without short-circuiting."
+)]
+#[inline(always)]
+fn regional_cap_mask_kernel(centers: &[f64], radii: &[f64], anchor: Vec3, reach: f64) -> u32 {
+    let n = radii.len();
+    let mut xs = [0.0; 32];
+    let mut ys = [0.0; 32];
+    let mut zs = [0.0; 32];
+    let mut rs = [0.0; 32];
+    for i in 0..n {
+        xs[i] = centers[3 * i];
+        ys[i] = centers[3 * i + 1];
+        zs[i] = centers[3 * i + 2];
+        rs[i] = radii[i];
+    }
+    let mut need = [false; 32];
+    for i in 0..32 {
+        let x = xs[i];
+        let y = ys[i];
+        let z = zs[i];
+        let radius = rs[i];
+        let length = x * x + y * y + z * z;
+        let extent = radius + reach;
+        let threshold = 1.0 - 0.5 * extent * extent - 64.0 * f64::EPSILON;
+        let projection = (x * anchor[0] + y * anchor[1] + z * anchor[2]).max(0.0);
+        let outside = (radius >= 0.0)
+            & (radius <= std::f64::consts::PI)
+            & (length >= f64::MIN_POSITIVE)
+            & (length <= f64::MAX)
+            & (threshold > 0.0)
+            & (projection * projection < (threshold * threshold) * length);
+        need[i] = !outside;
+    }
+    let mut mask = 0_u32;
+    for (i, &flag) in need[..n].iter().enumerate() {
+        mask |= u32::from(flag) << i;
+    }
+    mask
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline(never)]
+unsafe fn regional_cap_mask_avx2_fma(
+    centers: &[f64],
+    radii: &[f64],
+    anchor: Vec3,
+    reach: f64,
+) -> u32 {
+    regional_cap_mask_kernel(centers, radii, anchor, reach)
+}
+
+#[inline]
+fn select_regional_cap_mask() -> fn(&[f64], &[f64], Vec3, f64) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        return |c, r, a, reach| unsafe { regional_cap_mask_avx2_fma(c, r, a, reach) };
+    }
+    regional_cap_mask_kernel
+}
 
 /// Count a dense regional selection by rejecting distant caps before preparing
 /// their geometry, then scanning just the latitude rings that reach the region.
@@ -813,11 +882,15 @@ fn regional_cap_counts(
 
     // Any selected center lies within reach of this anchor. Stop constructing
     // the bound as soon as the selection proves too wide for regional pruning.
-    let anchor = center(first, resolution);
+    let north = center(first, resolution);
+    let south = center(last, resolution);
+    let diagonal = std::array::from_fn(|k| north[k] - south[k]);
+    if dot(diagonal, diagonal) > 0.25 {
+        return Ok(None);
+    }
+    let anchor = normalize(std::array::from_fn(|k| north[k] + south[k]))?;
     let mut reach_squared: f64 = 0.0;
-    // The last cell is often the farthest. Testing it first lets a wide
-    // selection bail out before decoding every center.
-    for &cell in std::iter::once(&last).chain(cells) {
+    for &cell in cells {
         let point = center(cell, resolution);
         let offset = std::array::from_fn(|k| point[k] - anchor[k]);
         reach_squared = reach_squared.max(dot(offset, offset));
@@ -826,37 +899,60 @@ fn regional_cap_counts(
         }
     }
     let reach = reach_squared.sqrt() + CONTAINMENT_EPSILON;
+    let mask_fn = select_regional_cap_mask();
+    let use_i32_deltas = radii.len() <= i32::MAX as usize;
     let chunk = |range: Range<usize>| {
+        let mut uniform = 0_i64;
         let caps = centers[3 * range.start..3 * range.end]
-            .chunks_exact(3)
-            .zip(&radii[range.clone()])
+            .chunks(3 * 32)
+            .zip(radii[range.clone()].chunks(32))
             .enumerate()
-            .filter_map(|(i, (v, &radius))| {
-                let axis = [v[0], v[1], v[2]];
-                // A hit requires |unit(axis) - anchor| <= radius + reach (chord <= arc).
-                // Square the dot-product bound to avoid normalizing distant directions.
-                let extent = radius + reach;
-                let threshold = 1.0 - 0.5 * extent * extent - 64.0 * f64::EPSILON;
-                let length_squared = dot(axis, axis);
-                if (0.0..=std::f64::consts::PI).contains(&radius)
-                    && length_squared.is_normal()
-                    && threshold > 0.0
-                    && dot(axis, anchor).max(0.0).powi(2) < threshold * threshold * length_squared
-                {
+            .flat_map(|(block, (xyz, radii))| {
+                let mut mask = mask_fn(xyz, radii, anchor, reach);
+                std::iter::from_fn(move || {
+                    if mask == 0 {
+                        return None;
+                    }
+                    let i = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    Some((
+                        block * 32 + i,
+                        [xyz[3 * i], xyz[3 * i + 1], xyz[3 * i + 2]],
+                        radii[i],
+                    ))
+                })
+            })
+            .filter_map(|(i, axis, radius)| {
+                let (axis, radius) = match cap_input(axis, radius, range.start + i) {
+                    Ok(input) => input,
+                    Err(error) => return Some(Err(NativeError::from(error))),
+                };
+                // 2 sin(r/2) >= r - r^3/24. The chord triangle inequality
+                // then certifies all selected centers with one comparison.
+                let inner = radius * (1.0 - radius * radius / 24.0) - reach;
+                let d = std::array::from_fn(|k| axis[k] - anchor[k]);
+                if inner > 0.0 && dot(d, d) + 64.0 * f64::EPSILON < inner * inner {
+                    uniform += 1;
                     return None;
                 }
-                Some(
-                    cap_input(axis, radius, range.start + i)
-                        .map(|(axis, radius)| scan_cap(axis, radius))
-                        .map_err(NativeError::from),
-                )
+                Some(Ok(scan_cap(axis, radius)))
             });
-        count_caps_in_cell_span(caps, resolution, cells, span.clone())
+        let mut counts = if use_i32_deltas {
+            count_caps_in_cell_span::<i32, _>(caps, resolution, cells, span.clone())?
+        } else {
+            count_caps_in_cell_span::<i64, _>(caps, resolution, cells, span.clone())?
+        };
+        if uniform != 0 {
+            for value in &mut counts {
+                *value += uniform;
+            }
+        }
+        Ok(counts)
     };
     // Each worker owns one span and its selected counts. Share the same
     // scratch budget as the dense counter and amortize each new span.
     let entries = length as usize + 1;
-    let max_workers = (MAX_DELTA_ENTRIES / entries.saturating_add(cells.len()))
+    let max_workers = (MAX_DELTA_ENTRIES_I32 / entries.saturating_add(cells.len()))
         .min(radii.len() / (entries / 8).max(4096))
         .max(1);
     run_with_parallelism(max_workers, max_workers > 1, threads, |parallel| {
@@ -949,7 +1045,8 @@ pub(crate) fn count_caps_per_cell(
         if let Some(span) = selected_span {
             let mut caps = prepare_caps(centers, radii)?;
             sort_caps_for_deltas(&mut caps, (span.end - span.start) as usize);
-            return count_caps_in_cell_span(caps.iter().map(Ok), resolution, cells, span).map(Some);
+            return count_caps_in_cell_span::<i64, _>(caps.iter().map(Ok), resolution, cells, span)
+                .map(Some);
         }
         if let Err(cell_error) = validate_cell_range(cells, resolution, "cells") {
             // Direct counting has always reported invalid caps before invalid cells.
@@ -1061,23 +1158,25 @@ pub(crate) fn count_caps_per_cell(
             },
         )));
     }
-    // For a large batch on a compact grid, give each worker its own deltas.
-    // It can then validate, prepare and consume each cap exactly once.
-    let max_workers =
-        (MAX_DELTA_ENTRIES / (cell_count + 1)).min(radii.len() / (cell_count / 64).max(1024));
-    if max_workers >= 2 {
-        return run_with_parallelism(max_workers, true, threads, |parallel| {
-            let workers = if parallel {
-                max_workers.min(rayon::current_num_threads())
-            } else {
-                1
-            };
-            count_caps_by_input(centers, radii, resolution, cell_count, workers).map(Some)
-        });
+    // For a large batch on a compact grid (resolution <= 7), give each worker
+    // its own L2-resident i32 deltas so it consumes each cap once.
+    if radii.len() <= i32::MAX as usize {
+        let max_workers = (MAX_DELTA_ENTRIES_I32 / (cell_count + 1))
+            .min(radii.len() / (cell_count / 64).max(2048));
+        if max_workers >= 2 {
+            return run_with_parallelism(max_workers, true, threads, |parallel| {
+                let workers = if parallel {
+                    max_workers.min(rayon::current_num_threads())
+                } else {
+                    1
+                };
+                count_caps_by_input(centers, radii, resolution, cell_count, workers).map(Some)
+            });
+        }
     }
     let mut caps = prepare_caps(centers, radii)?;
     if caps.is_empty() {
-        let mut counts = zeroed_cap_deltas(cell_count)?;
+        let mut counts = zeroed_cap_deltas(cell_count, 0_i64)?;
         counts.pop();
         return Ok(Some(counts));
     }
@@ -1110,13 +1209,16 @@ fn sort_caps_for_deltas(caps: &mut [Cap], delta_cells: usize) {
 }
 
 /// Count only the bounded RING span containing a selection, without cell hits.
-fn count_caps_in_cell_span<T: Borrow<Cap>>(
+fn count_caps_in_cell_span<D, T: Borrow<Cap>>(
     caps: impl IntoIterator<Item = NativeResult<T>>,
     resolution: u8,
     cells: &[u64],
     span: Range<u64>,
-) -> NativeResult<Vec<i64>> {
-    let mut deltas = zeroed_cap_deltas((span.end - span.start) as usize)?;
+) -> NativeResult<Vec<i64>>
+where
+    D: Copy + Default + AddAssign<D> + SubAssign<D> + From<i8> + Into<i64>,
+{
+    let mut deltas = zeroed_cap_deltas((span.end - span.start) as usize, D::default())?;
     if !span.is_empty() {
         let nside = 1_u64 << resolution;
         let first_ring = ring_of_cell(span.start, nside);
@@ -1128,8 +1230,8 @@ fn count_caps_in_cell_span<T: Borrow<Cap>>(
                 let start = range.start.max(span.start);
                 let end = range.end.min(span.end);
                 if start < end {
-                    deltas[(start - span.start) as usize] += 1;
-                    deltas[(end - span.start) as usize] -= 1;
+                    deltas[(start - span.start) as usize] += D::from(1);
+                    deltas[(end - span.start) as usize] -= D::from(1);
                 }
             };
             if cap.full_sphere {
@@ -1146,7 +1248,7 @@ fn count_caps_in_cell_span<T: Borrow<Cap>>(
             }
         }
     }
-    let mut running = 0;
+    let mut running = D::default();
     for delta in &mut deltas {
         running += *delta;
         *delta = running;
@@ -1158,7 +1260,7 @@ fn count_caps_in_cell_span<T: Borrow<Cap>>(
     counts.extend(
         cells
             .iter()
-            .map(|&cell| deltas[(cell - span.start) as usize]),
+            .map(|&cell| deltas[(cell - span.start) as usize].into()),
     );
     Ok(counts)
 }
@@ -1170,10 +1272,14 @@ fn count_caps_by_input(
     cell_count: usize,
     workers: usize,
 ) -> NativeResult<Vec<i64>> {
-    let mut counts = sum_cap_chunks(radii.len(), workers, |range| {
-        let start = range.start;
-        let end = range.end;
-        let mut deltas = zeroed_cap_deltas(cell_count)?;
+    let oom =
+        || NativeError::out_of_memory("Dense cap-count result is too large to fit in memory.");
+    let cap_count = radii.len();
+    let size = cap_count.div_ceil(workers);
+    let results = try_collect_indexed(cap_count.div_ceil(size), workers > 1, |i| {
+        let start = i * size;
+        let end = ((i + 1) * size).min(cap_count);
+        let mut deltas = zeroed_cap_deltas(cell_count, 0_i32)?;
         add_cap_batch(
             &centers[3 * start..3 * end],
             &radii[start..end],
@@ -1181,10 +1287,33 @@ fn count_caps_by_input(
             resolution,
             &mut deltas,
         )?;
-        Ok(deltas)
+        Ok::<_, NativeError>(deltas)
     })?;
-    counts.pop();
-    prefix_sum(&mut counts);
+    let mut parts = Vec::with_capacity(results.len());
+    for part in results {
+        parts.push(part?);
+    }
+    let mut counts = Vec::new();
+    counts.try_reserve_exact(cell_count).map_err(|_| oom())?;
+    let mut running = 0_i64;
+    let mut base = 0;
+    while base < cell_count {
+        let end = (base + 512).min(cell_count);
+        let len = end - base;
+        let mut tile = [0_i32; 512];
+        for part in &parts {
+            let slice = &part[base..end];
+            for i in 0..len {
+                tile[i] += slice[i];
+            }
+        }
+        for &delta in &tile[..len] {
+            running += i64::from(delta);
+            debug_assert!(running >= 0);
+            counts.push(running);
+        }
+        base = end;
+    }
     Ok(counts)
 }
 
@@ -1228,7 +1357,7 @@ fn count_caps_chunked(
     worker_count: usize,
 ) -> NativeResult<Vec<i64>> {
     if worker_count <= 1 {
-        let mut deltas = zeroed_cap_deltas(cell_count)?;
+        let mut deltas = zeroed_cap_deltas(cell_count, 0_i64)?;
         for cap in caps {
             add_cap_deltas(&mut deltas, cap, resolution);
         }
@@ -1249,7 +1378,7 @@ fn count_caps_chunked(
         caps.iter()
             .map(|cap| grid::cap_ring_range(nside, cap.minimum_z, cap.maximum_z)),
     );
-    let mut deltas = zeroed_cap_deltas(cell_count)?;
+    let mut deltas = zeroed_cap_deltas(cell_count, 0_i64)?;
     deltas.pop();
     let mut remaining = deltas.as_mut_slice();
     let mut chunks = Vec::new();
@@ -1324,13 +1453,14 @@ pub(super) fn compute_sweep_chunk(
     for index in range {
         let next_l = edge_sample(left, index + 1, "left_edge_xyz")?;
         let next_r = edge_sample(right, index + 1, "right_edge_xyz")?;
-        let footprint = prepare_sweep_footprint([l, r, next_r, next_l], index)?;
+        let vertices = [l, r, next_r, next_l];
         l = next_l;
         r = next_r;
         if overlap {
-            footprint.cover_overlap(resolution, &mut coverage.cells)?;
+            prepare_sweep_footprint(vertices, index)?
+                .cover_overlap(resolution, &mut coverage.cells)?;
         } else {
-            footprint.cover(resolution, &mut coverage.cells)?;
+            cover_sweep_segment(vertices, index, resolution, &mut coverage.cells)?;
         }
         coverage.offsets.push(coverage.cells.len() as u64);
     }
@@ -1728,8 +1858,13 @@ mod tests {
             for span in [0..total, 1..total - 1, total / 2..total / 2 + 1, 0..0] {
                 let mut cells = span.clone().rev().step_by(3).collect::<Vec<_>>();
                 cells.extend(cells.first().copied());
-                let actual =
-                    count_caps_in_cell_span(caps.iter().map(Ok), resolution, &cells, span).unwrap();
+                let actual = count_caps_in_cell_span::<i64, _>(
+                    caps.iter().map(Ok),
+                    resolution,
+                    &cells,
+                    span,
+                )
+                .unwrap();
                 let expected = cells
                     .iter()
                     .map(|&cell| dense[cell as usize])

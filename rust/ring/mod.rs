@@ -34,6 +34,7 @@ pub(crate) use grid::{
     validate_offsets, MAX_RESOLUTION,
 };
 pub(crate) use parallel::{pools_touched, run_with_parallelism};
+pub(crate) use plan::try_collect_indexed;
 
 /// Test input two layers need: `plan` prices a cap batch, `cover` answers one.
 #[cfg(test)]

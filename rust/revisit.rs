@@ -284,6 +284,142 @@ impl StatsState {
     }
 }
 
+/// Per-cell accumulator for union (`minimum_sources == 1`) streaming passes,
+/// omitting the unused `interval_count` field. Forms a monoid under
+/// chronological merge, allowing workers to process disjoint time slices
+/// independently without bounds-caching or binary searches.
+trait RunAccumulator: Copy + Send + Sync {
+    const EMPTY: Self;
+    fn observe(&mut self, segment: u32);
+    fn merge(&mut self, next: Self);
+    fn is_observed(&self) -> bool;
+    fn to_values(&self) -> [u64; 5];
+}
+
+#[derive(Clone, Copy)]
+struct UnionState16 {
+    last_stop: u16,
+    run_count: u16,
+    first_start: u16,
+    gap_sum: u16,
+    max_gap: u16,
+}
+
+impl RunAccumulator for UnionState16 {
+    const EMPTY: Self = Self {
+        last_stop: 0,
+        run_count: 0,
+        first_start: 0,
+        gap_sum: 0,
+        max_gap: 0,
+    };
+
+    #[inline(always)]
+    fn observe(&mut self, segment: u32) {
+        let segment = segment as u16;
+        let stop = segment + 1;
+        let last = self.last_stop;
+        if last == stop {
+            return;
+        }
+        if last == 0 {
+            self.first_start = segment;
+            self.run_count = 1;
+        } else if last < segment {
+            let gap = segment - last;
+            self.gap_sum += gap;
+            self.max_gap = self.max_gap.max(gap);
+            self.run_count += 1;
+        }
+        self.last_stop = stop;
+    }
+
+    #[inline(always)]
+    fn merge(&mut self, next: Self) {
+        if next.last_stop == 0 {
+            return;
+        }
+        if self.last_stop == 0 {
+            *self = next;
+            return;
+        }
+        if next.first_start > self.last_stop {
+            let gap = next.first_start - self.last_stop;
+            self.gap_sum += gap + next.gap_sum;
+            self.max_gap = self.max_gap.max(next.max_gap).max(gap);
+            self.run_count += next.run_count;
+        } else {
+            self.gap_sum += next.gap_sum;
+            self.max_gap = self.max_gap.max(next.max_gap);
+            self.run_count += next.run_count - 1;
+        }
+        self.last_stop = next.last_stop;
+    }
+
+    #[inline(always)]
+    fn is_observed(&self) -> bool {
+        self.last_stop != 0
+    }
+
+    #[inline(always)]
+    fn to_values(&self) -> [u64; 5] {
+        [
+            u64::from(self.run_count),
+            u64::from(self.gap_sum),
+            u64::from(self.max_gap),
+            u64::from(self.first_start),
+            u64::from(self.last_stop),
+        ]
+    }
+}
+
+impl RunAccumulator for StatsState {
+    const EMPTY: Self = Self::EMPTY;
+
+    #[inline(always)]
+    fn observe(&mut self, segment: u32) {
+        StatsState::observe(self, segment);
+    }
+
+    #[inline(always)]
+    fn merge(&mut self, next: Self) {
+        if next.last_stop == 0 {
+            return;
+        }
+        if self.last_stop == 0 {
+            *self = next;
+            return;
+        }
+        if next.first_start > self.last_stop {
+            let gap = next.first_start - self.last_stop;
+            self.gap_sum += gap + next.gap_sum;
+            self.max_gap = self.max_gap.max(next.max_gap).max(gap);
+            self.run_count += next.run_count;
+        } else {
+            self.gap_sum += next.gap_sum;
+            self.max_gap = self.max_gap.max(next.max_gap);
+            self.run_count += next.run_count - 1;
+        }
+        self.last_stop = next.last_stop;
+    }
+
+    #[inline(always)]
+    fn is_observed(&self) -> bool {
+        self.run_count != 0
+    }
+
+    #[inline(always)]
+    fn to_values(&self) -> [u64; 5] {
+        [
+            u64::from(self.run_count),
+            u64::from(self.gap_sum),
+            u64::from(self.max_gap),
+            u64::from(self.first_start),
+            u64::from(self.last_stop),
+        ]
+    }
+}
+
 fn stats_out_of_memory_error() -> NativeError {
     NativeError::out_of_memory("Revisit statistics are too large to fit in memory.")
 }
@@ -318,21 +454,15 @@ fn stats_with_capacity(cell_count: usize) -> NativeResult<RevisitStats> {
 }
 
 const STATS_BAND_CELLS: usize = 1 << 14;
+// Keep per-worker monoid copies small enough to stay inside L3 cache and avoid
+// multi-megabyte OS page-fault and merge overhead on each call.
+const MONOID_MAX_BYTES: usize = 8 * 1024 * 1024;
 
-/// Gather the observed cells of a dense grid, one band of cells per task.
-/// The six outputs are fresh memory, so most of the cost is first-touch page
-/// faults, which only overlap when the bands are written in parallel.
-fn dense_stats(states: &[StatsState], parallel: bool) -> NativeResult<RevisitStats> {
-    let observed = |band: &[StatsState]| band.iter().filter(|s| s.run_count != 0).count();
-    let mut counts = Vec::new();
-    counts
-        .try_reserve_exact(states.len().div_ceil(STATS_BAND_CELLS))
-        .map_err(|_| stats_out_of_memory_error())?;
-    if parallel {
-        counts.par_extend(states.par_chunks(STATS_BAND_CELLS).map(observed));
-    } else {
-        counts.extend(states.chunks(STATS_BAND_CELLS).map(observed));
-    }
+fn write_dense_stats<S: RunAccumulator>(
+    states: &[S],
+    counts: &[usize],
+    parallel: bool,
+) -> NativeResult<RevisitStats> {
     let total = counts.iter().sum();
     let mut out = stats_with_capacity(total)?;
     let mut rest = [
@@ -348,7 +478,7 @@ fn dense_stats(states: &[StatsState], parallel: bool) -> NativeResult<RevisitSta
     pieces
         .try_reserve_exact(counts.len())
         .map_err(|_| stats_out_of_memory_error())?;
-    for (band, (states, &count)) in states.chunks(STATS_BAND_CELLS).zip(&counts).enumerate() {
+    for (band, (states, &count)) in states.chunks(STATS_BAND_CELLS).zip(counts).enumerate() {
         let outputs = rest.each_mut().map(|values| {
             let (head, tail) = std::mem::take(values).split_at_mut(count);
             *values = tail;
@@ -356,20 +486,28 @@ fn dense_stats(states: &[StatsState], parallel: bool) -> NativeResult<RevisitSta
         });
         pieces.push((band * STATS_BAND_CELLS, states, outputs));
     }
-    let write = |(first, states, mut outputs): (usize, &[StatsState], [&mut [_]; 6])| {
-        let observed = states.iter().enumerate().filter(|(_, s)| s.run_count != 0);
-        for (slot, (offset, s)) in observed.enumerate() {
-            let values = [
-                (first + offset) as u64,
-                u64::from(s.run_count),
-                u64::from(s.gap_sum),
-                u64::from(s.max_gap),
-                u64::from(s.first_start),
-                u64::from(s.last_stop),
-            ];
-            for (output, value) in outputs.iter_mut().zip(values) {
-                output[slot] = std::mem::MaybeUninit::new(value);
+    let write = |(first, states, outputs): (usize, &[S], [&mut [_]; 6])| {
+        if outputs[0].len() == states.len() {
+            for (slot, s) in states.iter().enumerate() {
+                let [run_count, gap_sum, max_gap, first_start, last_stop] = s.to_values();
+                outputs[0][slot] = std::mem::MaybeUninit::new((first + slot) as u64);
+                outputs[1][slot] = std::mem::MaybeUninit::new(run_count);
+                outputs[2][slot] = std::mem::MaybeUninit::new(gap_sum);
+                outputs[3][slot] = std::mem::MaybeUninit::new(max_gap);
+                outputs[4][slot] = std::mem::MaybeUninit::new(first_start);
+                outputs[5][slot] = std::mem::MaybeUninit::new(last_stop);
             }
+            return;
+        }
+        let observed = states.iter().enumerate().filter(|(_, s)| s.is_observed());
+        for (slot, (offset, s)) in observed.enumerate() {
+            let [run_count, gap_sum, max_gap, first_start, last_stop] = s.to_values();
+            outputs[0][slot] = std::mem::MaybeUninit::new((first + offset) as u64);
+            outputs[1][slot] = std::mem::MaybeUninit::new(run_count);
+            outputs[2][slot] = std::mem::MaybeUninit::new(gap_sum);
+            outputs[3][slot] = std::mem::MaybeUninit::new(max_gap);
+            outputs[4][slot] = std::mem::MaybeUninit::new(first_start);
+            outputs[5][slot] = std::mem::MaybeUninit::new(last_stop);
         }
     };
     if parallel {
@@ -390,6 +528,67 @@ fn dense_stats(states: &[StatsState], parallel: bool) -> NativeResult<RevisitSta
         unsafe { values.set_len(total) };
     }
     Ok(out)
+}
+
+/// Gather the observed cells of a dense grid, one band of cells per task.
+/// The six outputs are fresh memory, so most of the cost is first-touch page
+/// faults, which only overlap when the bands are written in parallel.
+fn dense_stats<S: RunAccumulator>(states: &[S], parallel: bool) -> NativeResult<RevisitStats> {
+    let observed = |band: &[S]| band.iter().filter(|s| s.is_observed()).count();
+    let mut counts = Vec::new();
+    counts
+        .try_reserve_exact(states.len().div_ceil(STATS_BAND_CELLS))
+        .map_err(|_| stats_out_of_memory_error())?;
+    if parallel {
+        counts.par_extend(states.par_chunks(STATS_BAND_CELLS).map(observed));
+    } else {
+        counts.extend(states.chunks(STATS_BAND_CELLS).map(observed));
+    }
+    write_dense_stats(states, &counts, parallel)
+}
+
+/// Merge chronological per-worker grids into `parts[0]` and gather observed
+/// cells in parallel bands without an extra full-grid pass.
+fn merge_and_dense_stats<S: RunAccumulator>(
+    mut parts: Vec<Vec<S>>,
+    parallel: bool,
+) -> NativeResult<RevisitStats> {
+    let mut first = parts.remove(0);
+    if parts.is_empty() {
+        return dense_stats(&first, parallel);
+    }
+    let band_count = first.len().div_ceil(STATS_BAND_CELLS);
+    let mut counts = Vec::new();
+    counts
+        .try_reserve_exact(band_count)
+        .map_err(|_| stats_out_of_memory_error())?;
+    let merge_band = |(band_index, dst_band): (usize, &mut [S])| {
+        let start = band_index * STATS_BAND_CELLS;
+        let end = start + dst_band.len();
+        for src in &parts {
+            for (dst, &other) in dst_band.iter_mut().zip(&src[start..end]) {
+                dst.merge(other);
+            }
+        }
+        dst_band.iter().filter(|s| s.is_observed()).count()
+    };
+    if parallel {
+        counts.par_extend(
+            first
+                .par_chunks_mut(STATS_BAND_CELLS)
+                .enumerate()
+                .map(merge_band),
+        );
+    } else {
+        counts.extend(
+            first
+                .chunks_mut(STATS_BAND_CELLS)
+                .enumerate()
+                .map(merge_band),
+        );
+    }
+    drop(parts);
+    write_dense_stats(&first, &counts, parallel)
 }
 
 fn empty_stats() -> RevisitStats {
@@ -434,20 +633,22 @@ fn cache_sorted_row_bounds(
 }
 
 /// Replay the timeline in order on one thread, over the whole grid.
-fn observe_all(
+fn observe_all<S: RunAccumulator>(
     sources: SegmentedSources<'_>,
     segments: Range<usize>,
-    states: &mut [StatsState],
+    states: &mut [S],
     resolution: u8,
 ) -> NativeResult<()> {
+    let limit = states.len() as u64;
     for segment in segments {
-        for cells in sources.segment_slices(segment) {
-            for &cell in cells {
-                let index = usize::try_from(cell).ok();
-                let Some(state) = index.and_then(|index| states.get_mut(index)) else {
+        let bin = segment as u32;
+        for (&cells, &offsets) in sources.cell_arrays.iter().zip(sources.offset_arrays) {
+            let slice = &cells[offsets[segment] as usize..offsets[segment + 1] as usize];
+            for &cell in slice {
+                if cell >= limit {
                     return Err(invalid_source_cell(cell, resolution));
-                };
-                state.observe(segment as u32);
+                }
+                states[cell as usize].observe(bin);
             }
         }
     }
@@ -455,26 +656,30 @@ fn observe_all(
 }
 
 /// Replay the timeline in order, giving each worker a disjoint band of cells.
-fn observe_dense_union(
+fn observe_dense_union<S: RunAccumulator>(
     sources: SegmentedSources<'_>,
     segment_count: usize,
-    states: &mut [StatsState],
+    states: &mut [S],
     resolution: u8,
     workers: usize,
 ) -> NativeResult<()> {
     let source_count = sources.cell_arrays.len();
     let fill = |first: u64,
-                states: &mut [StatsState],
+                states: &mut [S],
                 segments: Range<usize>,
                 bounds: &[(u32, u32)]|
      -> NativeResult<()> {
         let stop = first + states.len() as u64;
         for (row, segment) in segments.enumerate() {
-            for (source, mut cells) in sources.segment_slices(segment).enumerate() {
-                let (low, high) = bounds[row * source_count + source];
+            let row_bounds = &bounds[row * source_count..(row + 1) * source_count];
+            let bin = segment as u32;
+            for (source, &(low, high)) in row_bounds.iter().enumerate() {
                 if u64::from(high) < first || u64::from(low) >= stop {
                     continue;
                 }
+                let offsets = sources.offset_arrays[source];
+                let mut cells = &sources.cell_arrays[source]
+                    [offsets[segment] as usize..offsets[segment + 1] as usize];
                 if u64::from(low) < first {
                     cells = &cells[cells.partition_point(|&c| c < first)..];
                 }
@@ -482,11 +687,7 @@ fn observe_dense_union(
                     cells = &cells[..cells.partition_point(|&c| c < stop)];
                 }
                 for &cell in cells {
-                    let index = usize::try_from(cell - first).ok();
-                    let Some(state) = index.and_then(|index| states.get_mut(index)) else {
-                        return Err(invalid_source_cell(cell, resolution));
-                    };
-                    state.observe(segment as u32);
+                    states[(cell - first) as usize].observe(bin);
                 }
             }
         }
@@ -521,6 +722,71 @@ fn observe_dense_union(
     Ok(())
 }
 
+fn revisit_dense_union<S: RunAccumulator>(
+    sources: SegmentedSources<'_>,
+    segment_count: usize,
+    total_hits: usize,
+    cell_count: usize,
+    resolution: u8,
+) -> NativeResult<Option<RevisitStats>> {
+    let state_bytes = cell_count.saturating_mul(size_of::<S>());
+    let max_monoid = MONOID_MAX_BYTES / state_bytes.max(1);
+    let parallel_worthwhile = total_hits >= 1 << 18 && segment_count >= 16;
+    ring::run_with_parallelism(
+        segment_count.div_ceil(64).max(1),
+        parallel_worthwhile,
+        None,
+        |parallel| {
+            let threads = if parallel {
+                rayon::current_num_threads()
+            } else {
+                1
+            };
+            if parallel && max_monoid >= threads.clamp(2, 4) {
+                let workers = threads.min(max_monoid).min(segment_count / 4).max(1);
+                if workers >= 2 {
+                    let chunk = segment_count.div_ceil(workers);
+                    let count = segment_count.div_ceil(chunk);
+                    let parts = ring::try_collect_indexed(count, true, |worker| {
+                        let start = worker * chunk;
+                        let end = (start + chunk).min(segment_count);
+                        let mut states = Vec::new();
+                        states
+                            .try_reserve_exact(cell_count)
+                            .map_err(|_| stats_out_of_memory_error())?;
+                        states.resize(cell_count, S::EMPTY);
+                        observe_all(sources, start..end, &mut states, resolution)?;
+                        Ok::<_, NativeError>(states)
+                    })?;
+                    let parts = parts.into_iter().collect::<NativeResult<Vec<_>>>()?;
+                    return merge_and_dense_stats(parts, true).map(Some);
+                }
+            }
+            let mut states = Vec::new();
+            if states.try_reserve_exact(cell_count).is_err() {
+                return Ok(None);
+            }
+            let hits_per_row = total_hits / segment_count / sources.cell_arrays.len();
+            let band_workers = if parallel && total_hits >= 1 << 20 && hits_per_row >= 8 {
+                states.par_extend(rayon::iter::repeat_n(S::EMPTY, cell_count));
+                threads.min(hits_per_row)
+            } else {
+                states.resize(cell_count, S::EMPTY);
+                1
+            };
+            observe_dense_union(
+                sources,
+                segment_count,
+                &mut states,
+                resolution,
+                band_workers,
+            )?;
+            let bands = cell_count.div_ceil(STATS_BAND_CELLS);
+            dense_stats(&states, parallel && bands >= 4).map(Some)
+        },
+    )
+}
+
 pub(crate) fn revisit_stats(
     cell_arrays: &[&[u64]],
     offset_arrays: &[&[u64]],
@@ -543,60 +809,60 @@ pub(crate) fn revisit_stats(
 
     // Dense state is a flat grid; sparse state is keyed by observed cell. Both
     // hold one accumulator per cell, never one per run.
-    if let Some(cell_count) = dense_state_length(resolution, total_hits, size_of::<StatsState>()) {
+    if minimum_sources == 1 {
+        if segment_count < u16::MAX as usize {
+            if let Some(cell_count) =
+                dense_state_length(resolution, total_hits, size_of::<UnionState16>())
+            {
+                if let Some(stats) = revisit_dense_union::<UnionState16>(
+                    sources,
+                    segment_count,
+                    total_hits,
+                    cell_count,
+                    resolution,
+                )? {
+                    return Ok(stats);
+                }
+            }
+        } else if let Some(cell_count) =
+            dense_state_length(resolution, total_hits, size_of::<StatsState>())
+        {
+            if let Some(stats) = revisit_dense_union::<StatsState>(
+                sources,
+                segment_count,
+                total_hits,
+                cell_count,
+                resolution,
+            )? {
+                return Ok(stats);
+            }
+        }
+    } else if let Some(cell_count) =
+        dense_state_length(resolution, total_hits, size_of::<StatsState>())
+    {
         let mut states = Vec::new();
         if states.try_reserve_exact(cell_count).is_ok() {
-            if minimum_sources == 1 {
-                // Each worker reads the offsets. Bound their number by the hits
-                // per row so tiny or mostly empty rows stay cheap to replay.
-                let hits_per_row = total_hits / segment_count / cell_arrays.len();
-                ring::run_with_parallelism(
-                    hits_per_row,
-                    total_hits >= 1 << 20 && hits_per_row >= 8,
-                    None,
-                    |parallel| {
-                        let workers = if parallel {
-                            // The grid is fresh memory, so clearing it is mostly
-                            // first-touch page faults, which only overlap when
-                            // the workers share them.
-                            states.par_extend(rayon::iter::repeat_n(StatsState::EMPTY, cell_count));
-                            rayon::current_num_threads().min(hits_per_row)
-                        } else {
-                            states.resize(cell_count, StatsState::EMPTY);
-                            1
-                        };
-                        observe_dense_union(
-                            sources,
-                            segment_count,
-                            &mut states,
-                            resolution,
-                            workers,
-                        )
-                    },
+            states.resize(cell_count, StatsState::EMPTY);
+            let mut touched: Vec<usize> = Vec::new();
+            for segment in 0..segment_count {
+                accumulate_dense_segment(
+                    sources,
+                    segment,
+                    minimum_sources,
+                    &mut states,
+                    &mut touched,
+                    resolution,
+                    stats_out_of_memory_error,
                 )?;
-            } else {
-                states.resize(cell_count, StatsState::EMPTY);
-                let mut touched: Vec<usize> = Vec::new();
-                for segment in 0..segment_count {
-                    accumulate_dense_segment(
-                        sources,
-                        segment,
-                        minimum_sources,
-                        &mut states,
-                        &mut touched,
-                        resolution,
-                        stats_out_of_memory_error,
-                    )?;
-                    let segment = segment as u32;
-                    for &cell in &touched {
-                        let state = &mut states[cell];
-                        if state.interval_count >= minimum_sources {
-                            state.observe(segment);
-                        }
-                        state.interval_count = 0;
+                let segment = segment as u32;
+                for &cell in &touched {
+                    let state = &mut states[cell];
+                    if state.interval_count >= minimum_sources {
+                        state.observe(segment);
                     }
-                    touched.clear();
+                    state.interval_count = 0;
                 }
+                touched.clear();
             }
             let bands = states.len().div_ceil(STATS_BAND_CELLS);
             return ring::run_with_parallelism(bands, bands >= 4, None, |parallel| {
@@ -653,6 +919,10 @@ pub(crate) fn revisit_stats(
             }
         }
     }
+    sparse_stats(states)
+}
+
+fn sparse_stats(states: HashMap<u64, StatsState>) -> NativeResult<RevisitStats> {
     let mut observed: Vec<(u64, StatsState)> = Vec::new();
     observed
         .try_reserve_exact(states.len())

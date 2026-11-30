@@ -6,6 +6,21 @@ omitted.
 
 ## Unreleased
 
+### Performance
+
+- `revisit()` uses compact 16-bit union accumulators with parallel monoid
+  merges on compact grids.
+- Dense and regional `cover_cap(..., reduce=Count())` batches use 32-bit
+  difference grids and AVX2+FMA batched ring scans (including seam-crossing
+  caps) and regional cap culling.
+- On eight logical CPUs, covering the three 14-day Sentinel-2 swaths took
+  about 7% less time than in v1.1.0 when both builds used the same scheduling.
+  The example also runs the three calls concurrently, bringing its coverage
+  stage from 12.55 ms to 10.31 ms (18% less time overall).
+- `cell_centers()` decodes consecutive RING IDs faster. In warmed full-grid
+  lookups on the same host, resolution 6 took 0.44 ms (2.57 ms in v1.1.0)
+  and resolution 7 took 1.52 ms (3.87 ms in v1.1.0).
+
 ## [1.1.0] — 2026-11-21
 
 ### Features
