@@ -136,7 +136,7 @@ pub(super) fn plan_from_ranges(ranges: Vec<Range<usize>>) -> CandidatePlan {
 /// Map `0..len` into a vector reserved up front, so an input-sized batch
 /// reports running out of memory instead of aborting. Rayon's indexed
 /// collection reuses the reservation rather than allocating its own.
-pub(super) fn try_collect_indexed<T: Send>(
+pub(crate) fn try_collect_indexed<T: Send>(
     len: usize,
     parallel: bool,
     item: impl Fn(usize) -> T + Send + Sync,

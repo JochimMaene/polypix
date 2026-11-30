@@ -85,6 +85,8 @@ def ground_swath(
 def cover_constellation(
     left_edges: npt.NDArray[np.float64],
     right_edges: npt.NDArray[np.float64],
+    *,
+    resolution: int = HEALPIX_RESOLUTION,
 ) -> list[px.Coverage]:
     """Cover every one-minute interval of every spacecraft's swath."""
 
@@ -92,7 +94,7 @@ def cover_constellation(
         return px.cover_sweep(
             left_edges[:, satellite],
             right_edges[:, satellite],
-            resolution=HEALPIX_RESOLUTION,
+            resolution=resolution,
         )
 
     # The calls share Polypix's native worker pool. map keeps catalogue order.
@@ -140,7 +142,9 @@ def analyze() -> EarthObservationAnalysis:
     swath_elapsed_s = time.perf_counter() - swath_started
 
     coverage_started = time.perf_counter()
-    coverages = cover_constellation(left_edges, right_edges)
+    coverages = cover_constellation(
+        left_edges, right_edges, resolution=HEALPIX_RESOLUTION
+    )
     coverage_elapsed_s = time.perf_counter() - coverage_started
 
     reduction_started = time.perf_counter()

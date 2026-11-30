@@ -41,9 +41,11 @@ pub(super) struct ScanRing {
     pub(super) ring: Ring,
     pub(super) step: f64,
     inverse_radial: f64,
+    tangent: f64,
     /// sqrt(inverse_radial), the ring's share of the tangent rounding bound.
     root_inverse_radial: f64,
     offsets_per_radian: f64,
+    one_minus_shift: f64,
     offset_padding: f64,
     pub(super) step_sine: f64,
     pub(super) step_cosine: f64,
@@ -54,6 +56,7 @@ impl ScanRing {
         let step = TAU / ring.cells as f64;
         let (step_sine, step_cosine) = step.sin_cos();
         let offsets_per_radian = ring.cells as f64 / TAU;
+        let inverse_radial = ring.radial.recip();
         // Near a pole the same angular tolerance spans more longitude.
         // Include index rounding so a ring scan keeps the same boundary ties as a point test.
         let offset_padding = SCAN_TOLERANCE / ring.radial * offsets_per_radian
@@ -61,9 +64,11 @@ impl ScanRing {
         Self {
             ring,
             step,
-            inverse_radial: ring.radial.recip(),
-            root_inverse_radial: ring.radial.recip().sqrt(),
+            inverse_radial,
+            tangent: ring.z * inverse_radial,
+            root_inverse_radial: inverse_radial.sqrt(),
             offsets_per_radian,
+            one_minus_shift: 1.0 - ring.shift,
             offset_padding,
             step_sine,
             step_cosine,
@@ -818,63 +823,171 @@ fn narrow_cap_bins<const LONG_SERIES: bool>(
     )
 }
 
+/// 2 asin(sqrt(t)) in bins from five series terms, accurate to < 5e-9 rad for
+/// t <= 0.054 (covering compact caps with sin(r) <= 0.45 * radial).
+#[inline(always)]
+fn banded_half_width(t: f64, scale: f64) -> f64 {
+    let poly = t.mul_add(
+        t.mul_add(
+            t.mul_add(t.mul_add(35.0 / 1152.0, 5.0 / 112.0), 3.0 / 40.0),
+            1.0 / 6.0,
+        ),
+        1.0,
+    );
+    (2.0 * t.sqrt() * scale) * poly
+}
+
+/// sin(x) and cos(x) for x in [0, pi/2] to within 1 ULP, branchless so
+/// `CapBlock::prepare_fast` vectorizes across neighboring caps without libm calls.
+#[inline(always)]
+fn kernel_half_sin_cos(x: f64) -> (f64, f64) {
+    let swap = x > std::f64::consts::FRAC_PI_4;
+    let y = if swap {
+        std::f64::consts::FRAC_PI_2 - x
+    } else {
+        x
+    };
+    let u = y * y;
+    let s = y * u.mul_add(
+        u.mul_add(
+            u.mul_add(
+                u.mul_add(
+                    u.mul_add(
+                        u.mul_add(
+                            u.mul_add(-1.0 / 1_307_674_368_000.0, 1.0 / 6_227_020_800.0),
+                            -1.0 / 39_916_800.0,
+                        ),
+                        1.0 / 362_880.0,
+                    ),
+                    -1.0 / 5_040.0,
+                ),
+                1.0 / 120.0,
+            ),
+            -1.0 / 6.0,
+        ),
+        1.0,
+    );
+    let c = u.mul_add(
+        u.mul_add(
+            u.mul_add(
+                u.mul_add(
+                    u.mul_add(
+                        u.mul_add(
+                            u.mul_add(
+                                u.mul_add(1.0 / 20_922_789_888_000.0, -1.0 / 87_178_291_200.0),
+                                1.0 / 479_001_600.0,
+                            ),
+                            -1.0 / 3_628_800.0,
+                        ),
+                        1.0 / 40_320.0,
+                    ),
+                    -1.0 / 720.0,
+                ),
+                1.0 / 24.0,
+            ),
+            -0.5,
+        ),
+        1.0,
+    );
+    if swap {
+        (c, s)
+    } else {
+        (s, c)
+    }
+}
+
 const CAP_LANES: usize = 16;
 
 // Only a boundary tie needs the rest of Cap. Keep the normalized axis and
 // effective radius to reconstruct its exact geometry in that case.
-struct BandedCap {
+#[derive(Clone, Copy)]
+pub(super) struct BandedCap {
     axis: Vec3,
     radial: f64,
     squared_chord_radius: f64,
     longitude: f64,
     effective_radius: f64,
-    rings: Range<usize>,
+    first_ring: u16,
+    end_ring: u16,
+}
+
+pub(super) struct BandedChunk {
+    pub(super) non_seam: Vec<Vec<BandedCap>>,
+    pub(super) seam: Vec<Vec<BandedCap>>,
+    pub(super) fallback: Vec<Cap>,
+}
+
+impl BandedCap {
+    const EMPTY: Self = Self {
+        axis: [0.0; 3],
+        radial: 0.0,
+        squared_chord_radius: 0.0,
+        longitude: 0.0,
+        effective_radius: 0.0,
+        first_ring: 0,
+        end_ring: 0,
+    };
 }
 
 /// Process caps with nearby northern edges together. One ring's geometry and
 /// its count deltas stay hot while the group solves its longitude bounds.
 #[inline(always)]
-fn count_cap_band(group: &[BandedCap], rings: &[ScanRing], deltas: &mut [i64]) {
+fn count_cap_band<const SEAM: bool, const WIDE_TIE: bool>(
+    group: &[BandedCap],
+    rings: &[ScanRing],
+    deltas: &mut [i32],
+    cell_offset: u64,
+) {
     let mut z = [0.0; CAP_LANES];
     let mut radial = [0.0; CAP_LANES];
     let mut inverse = [0.0; CAP_LANES];
     let mut chord = [0.0; CAP_LANES];
     let mut longitude = [0.0; CAP_LANES];
+    let mut first = usize::MAX;
+    let mut end = 0_usize;
     for (i, item) in group.iter().enumerate() {
         z[i] = item.axis[2];
         radial[i] = item.radial;
         inverse[i] = 0.25 / radial[i];
         chord[i] = item.squared_chord_radius;
         longitude[i] = item.longitude;
+        first = first.min(usize::from(item.first_ring));
+        end = end.max(usize::from(item.end_ring));
     }
-    let first = group.iter().map(|v| v.rings.start).min().unwrap();
-    let end = group.iter().map(|v| v.rings.end).max().unwrap();
+    let n = group.len();
     for scan in &rings[first..end] {
         let ring = &scan.ring;
         // Plain loops rather than array::from_fn: its closure is not inlined
-        // into the AVX2 instance, which then runs these solves as SSE2.
+        // into the SIMD instance, which then runs these solves as SSE2.
         let mut west = [0_i32; CAP_LANES];
         let mut east = [0_i32; CAP_LANES];
         let mut ambiguous = 0_u32;
+        let base = if SEAM {
+            1_i32
+        } else {
+            (ring.start - cell_offset) as i32 + 1
+        };
         for i in 0..CAP_LANES {
             let dr = radial[i] - ring.radial;
             let dz = z[i] - ring.z;
-            let t =
-                ((chord[i] - (dr * dr + dz * dz)) * (inverse[i] * scan.inverse_radial)).max(0.0);
-            let width = narrow_half_width(t, scan.offsets_per_radian);
-            let mid = longitude[i] * scan.offsets_per_radian - ring.shift;
+            let dist_sq = dr.mul_add(dr, dz * dz);
+            let t = ((chord[i] - dist_sq) * (inverse[i] * scan.inverse_radial)).max(0.0);
+            let width = banded_half_width(t, scan.offsets_per_radian);
+            let mid = longitude[i].mul_add(scan.offsets_per_radian, -ring.shift);
             // The ULP at this bias is 1/1024 bin. Its low word holds the
             // signed fixed-point offset, including for negative seam offsets.
             const BIAS: f64 = (3_u64 << 41) as f64;
             let w = ((mid - width) + BIAS).to_bits() as i32;
             let e = ((mid + width) + BIAS).to_bits() as i32;
-            let tie = (w & 1023 == 0) | (e & 1023 == 0);
+            let tie = if WIDE_TIE {
+                ((w.wrapping_add(1) & 1023) <= 2) | ((e.wrapping_add(1) & 1023) <= 2)
+            } else {
+                (w & 1023 == 0) | (e & 1023 == 0)
+            };
             ambiguous |= u32::from(tie) << i;
-            let base = ring.start as i32 + 1;
             west[i] = (w >> 10) + base;
             east[i] = (e >> 10) + base;
         }
-        let n = group.len();
         if n < CAP_LANES {
             ambiguous &= (1 << n) - 1;
         }
@@ -884,23 +997,52 @@ fn count_cap_band(group: &[BandedCap], rings: &[ScanRing], deltas: &mut [i64]) {
             // The exact scan counts this lane. Equal endpoints cancel in the delta loop below.
             west[i] = 0;
             east[i] = 0;
-            add_exact_ring(&group[i], scan, deltas);
+            add_exact_ring_i32(&group[i], scan, deltas, cell_offset);
         }
-        for (&start, &stop) in west[..n].iter().zip(&east[..n]) {
-            deltas[start as usize] += 1;
-            deltas[stop as usize] -= 1;
+        if SEAM {
+            let ring_cells = ring.cells as i32;
+            let ring_start = (ring.start - cell_offset) as usize;
+            let ring_end = ring_start + ring.cells as usize;
+            for (&w_idx, &e_idx) in west[..n].iter().zip(&east[..n]) {
+                if w_idx >= e_idx {
+                    continue;
+                }
+                if w_idx < 0 {
+                    deltas[ring_start + (ring_cells + w_idx) as usize] += 1;
+                    deltas[ring_end] -= 1;
+                    if e_idx > 0 {
+                        deltas[ring_start] += 1;
+                        deltas[ring_start + e_idx as usize] -= 1;
+                    }
+                } else if e_idx > ring_cells {
+                    if w_idx < ring_cells {
+                        deltas[ring_start + w_idx as usize] += 1;
+                        deltas[ring_end] -= 1;
+                    }
+                    deltas[ring_start] += 1;
+                    deltas[ring_start + (e_idx - ring_cells) as usize] -= 1;
+                } else {
+                    deltas[ring_start + w_idx as usize] += 1;
+                    deltas[ring_start + e_idx as usize] -= 1;
+                }
+            }
+        } else {
+            for (&start, &stop) in west[..n].iter().zip(&east[..n]) {
+                deltas[start as usize] += 1;
+                deltas[stop as usize] -= 1;
+            }
         }
     }
 }
 
 #[inline(never)]
-fn add_exact_ring(item: &BandedCap, scan: &ScanRing, deltas: &mut [i64]) {
+fn add_exact_ring_i32(item: &BandedCap, scan: &ScanRing, deltas: &mut [i32], cell_offset: u64) {
     visit_cap_ring(
         &scan_cap(item.axis, item.effective_radius),
         scan,
         &mut |span| {
-            deltas[span.start as usize] += 1;
-            deltas[span.end as usize] -= 1;
+            deltas[(span.start - cell_offset) as usize] += 1;
+            deltas[(span.end - cell_offset) as usize] -= 1;
         },
     );
 }
@@ -908,8 +1050,37 @@ fn add_exact_ring(item: &BandedCap, scan: &ScanRing, deltas: &mut [i64]) {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline(never)]
-unsafe fn count_cap_band_avx2(group: &[BandedCap], rings: &[ScanRing], deltas: &mut [i64]) {
-    count_cap_band(group, rings, deltas);
+unsafe fn count_cap_band_avx2<const SEAM: bool, const WIDE_TIE: bool>(
+    group: &[BandedCap],
+    rings: &[ScanRing],
+    deltas: &mut [i32],
+    cell_offset: u64,
+) {
+    count_cap_band::<SEAM, WIDE_TIE>(group, rings, deltas, cell_offset);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[inline(never)]
+unsafe fn count_cap_band_avx2_fma<const SEAM: bool, const WIDE_TIE: bool>(
+    group: &[BandedCap],
+    rings: &[ScanRing],
+    deltas: &mut [i32],
+    cell_offset: u64,
+) {
+    count_cap_band::<SEAM, WIDE_TIE>(group, rings, deltas, cell_offset);
+}
+
+#[cfg(all(target_arch = "x86_64", has_avx512))]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+#[inline(never)]
+unsafe fn count_cap_band_avx512<const SEAM: bool, const WIDE_TIE: bool>(
+    group: &[BandedCap],
+    rings: &[ScanRing],
+    deltas: &mut [i32],
+    cell_offset: u64,
+) {
+    count_cap_band::<SEAM, WIDE_TIE>(group, rings, deltas, cell_offset);
 }
 
 /// Caps prepared side by side before any is counted. Each stage is a short
@@ -938,8 +1109,24 @@ struct CapBlock {
 impl CapBlock {
     /// The same operations as `cap_input` and `scan_cap`, cap by cap, so
     /// every exact field matches. Returns false if any input is invalid.
+    #[cfg(test)]
     #[inline(always)]
     fn prepare(&mut self, centers: &[f64], radii: &[f64], nside: u64) -> bool {
+        self.prepare_inner::<false>(centers, radii, nside)
+    }
+
+    #[inline(always)]
+    fn prepare_fast(&mut self, centers: &[f64], radii: &[f64], nside: u64) -> bool {
+        self.prepare_inner::<true>(centers, radii, nside)
+    }
+
+    #[inline(always)]
+    fn prepare_inner<const FAST_SINCOS: bool>(
+        &mut self,
+        centers: &[f64],
+        radii: &[f64],
+        nside: u64,
+    ) -> bool {
         let mut valid = true;
         for (i, (v, &radius)) in centers.chunks_exact(3).zip(radii).enumerate() {
             let finite = v[0].is_finite() & v[1].is_finite() & v[2].is_finite();
@@ -959,10 +1146,18 @@ impl CapBlock {
             return false;
         }
         let count = radii.len();
-        for i in 0..count {
-            let (half_chord, half_complement_chord) = (0.5 * self.radius[i]).sin_cos();
-            self.half_chord[i] = half_chord;
-            self.half_complement_chord[i] = half_complement_chord;
+        if FAST_SINCOS {
+            for i in 0..count {
+                let (half_chord, half_complement_chord) = kernel_half_sin_cos(0.5 * self.radius[i]);
+                self.half_chord[i] = half_chord;
+                self.half_complement_chord[i] = half_complement_chord;
+            }
+        } else {
+            for i in 0..count {
+                let (half_chord, half_complement_chord) = (0.5 * self.radius[i]).sin_cos();
+                self.half_chord[i] = half_chord;
+                self.half_complement_chord[i] = half_complement_chord;
+            }
         }
         let mut abnormal = false;
         for i in 0..count {
@@ -1039,14 +1234,50 @@ pub(super) fn add_cap_batch(
     radii: &[f64],
     start: usize,
     resolution: u8,
-    deltas: &mut [i64],
+    deltas: &mut [i32],
 ) -> NativeResult<()> {
     #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2") {
-        // SAFETY: the runtime check covers this function's target feature.
-        return unsafe { add_cap_batch_avx2(centers, radii, start, resolution, deltas) };
+    {
+        #[cfg(has_avx512)]
+        if is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512dq")
+            && is_x86_feature_detected!("avx512vl")
+            && is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+        {
+            // SAFETY: the runtime check covers all enabled target features.
+            return unsafe { add_cap_batch_avx512(centers, radii, start, resolution, deltas) };
+        }
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: the runtime check covers AVX2 and FMA.
+            return unsafe { add_cap_batch_avx2_fma(centers, radii, start, resolution, deltas) };
+        }
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: the runtime check covers AVX2.
+            return unsafe { add_cap_batch_avx2(centers, radii, start, resolution, deltas) };
+        }
     }
-    add_cap_batch_with(centers, radii, start, resolution, deltas, count_cap_band)
+    if resolution <= 7 {
+        add_cap_batch_with(
+            centers,
+            radii,
+            start,
+            resolution,
+            deltas,
+            count_cap_band::<false, false>,
+            count_cap_band::<true, false>,
+        )
+    } else {
+        add_cap_batch_with(
+            centers,
+            radii,
+            start,
+            resolution,
+            deltas,
+            count_cap_band::<false, true>,
+            count_cap_band::<true, true>,
+        )
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1056,19 +1287,117 @@ unsafe fn add_cap_batch_avx2(
     radii: &[f64],
     start: usize,
     resolution: u8,
-    deltas: &mut [i64],
+    deltas: &mut [i32],
 ) -> NativeResult<()> {
-    add_cap_batch_with(
-        centers,
-        radii,
-        start,
-        resolution,
-        deltas,
-        |group, rings, deltas| {
-            // SAFETY: this function's caller checked for AVX2.
-            unsafe { count_cap_band_avx2(group, rings, deltas) }
-        },
-    )
+    if resolution <= 7 {
+        add_cap_batch_with(
+            centers,
+            radii,
+            start,
+            resolution,
+            deltas,
+            |group, rings, deltas, off| unsafe {
+                count_cap_band_avx2::<false, false>(group, rings, deltas, off)
+            },
+            |group, rings, deltas, off| unsafe {
+                count_cap_band_avx2::<true, false>(group, rings, deltas, off)
+            },
+        )
+    } else {
+        add_cap_batch_with(
+            centers,
+            radii,
+            start,
+            resolution,
+            deltas,
+            |group, rings, deltas, off| unsafe {
+                count_cap_band_avx2::<false, true>(group, rings, deltas, off)
+            },
+            |group, rings, deltas, off| unsafe {
+                count_cap_band_avx2::<true, true>(group, rings, deltas, off)
+            },
+        )
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn add_cap_batch_avx2_fma(
+    centers: &[f64],
+    radii: &[f64],
+    start: usize,
+    resolution: u8,
+    deltas: &mut [i32],
+) -> NativeResult<()> {
+    if resolution <= 7 {
+        add_cap_batch_with(
+            centers,
+            radii,
+            start,
+            resolution,
+            deltas,
+            |group, rings, deltas, off| unsafe {
+                count_cap_band_avx2_fma::<false, false>(group, rings, deltas, off)
+            },
+            |group, rings, deltas, off| unsafe {
+                count_cap_band_avx2_fma::<true, false>(group, rings, deltas, off)
+            },
+        )
+    } else {
+        add_cap_batch_with(
+            centers,
+            radii,
+            start,
+            resolution,
+            deltas,
+            |group, rings, deltas, off| unsafe {
+                count_cap_band_avx2_fma::<false, true>(group, rings, deltas, off)
+            },
+            |group, rings, deltas, off| unsafe {
+                count_cap_band_avx2_fma::<true, true>(group, rings, deltas, off)
+            },
+        )
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", has_avx512))]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+unsafe fn add_cap_batch_avx512(
+    centers: &[f64],
+    radii: &[f64],
+    start: usize,
+    resolution: u8,
+    deltas: &mut [i32],
+) -> NativeResult<()> {
+    if resolution <= 7 {
+        add_cap_batch_with(
+            centers,
+            radii,
+            start,
+            resolution,
+            deltas,
+            |group, rings, deltas, off| unsafe {
+                count_cap_band_avx512::<false, false>(group, rings, deltas, off)
+            },
+            |group, rings, deltas, off| unsafe {
+                count_cap_band_avx512::<true, false>(group, rings, deltas, off)
+            },
+        )
+    } else {
+        add_cap_batch_with(
+            centers,
+            radii,
+            start,
+            resolution,
+            deltas,
+            |group, rings, deltas, off| unsafe {
+                count_cap_band_avx512::<false, true>(group, rings, deltas, off)
+            },
+            |group, rings, deltas, off| unsafe {
+                count_cap_band_avx512::<true, true>(group, rings, deltas, off)
+            },
+        )
+    }
 }
 
 #[inline(always)]
@@ -1077,13 +1406,14 @@ fn add_cap_batch_with(
     radii: &[f64],
     start: usize,
     resolution: u8,
-    deltas: &mut [i64],
-    count_band: impl Fn(&[BandedCap], &[ScanRing], &mut [i64]),
+    deltas: &mut [i32],
+    count_band: impl Fn(&[BandedCap], &[ScanRing], &mut [i32], u64),
+    count_seam_band: impl Fn(&[BandedCap], &[ScanRing], &mut [i32], u64),
 ) -> NativeResult<()> {
     let nside = 1 << resolution;
     // There are nside latitude bands. Require eight input caps per band on average.
     const MIN_CAPS_PER_BAND: usize = 8;
-    let rings = (resolution <= 7 && radii.len() >= MIN_CAPS_PER_BAND * nside as usize)
+    let rings = (resolution <= 8 && radii.len() >= MIN_CAPS_PER_BAND * nside as usize)
         .then(|| cached_scan_rings(resolution))
         .flatten();
     // Without the ring table no cap reaches the band kernel, and a block
@@ -1091,15 +1421,36 @@ fn add_cap_batch_with(
     let Some(rings) = rings else {
         for input in cap_inputs(centers, radii, start) {
             let (axis, radius) = input?;
-            super::cover::add_cap_deltas(deltas, &scan_cap(axis, radius), resolution);
+            super::cover::add_cap_deltas_i32(deltas, &scan_cap(axis, radius), resolution);
         }
         return Ok(());
     };
-    let mut groups = Vec::new();
     let group_count = rings.len().div_ceil(4);
     let oom = || NativeError::out_of_memory(crate::error::COVERAGE_OUT_OF_MEMORY);
-    groups.try_reserve_exact(group_count).map_err(|_| oom())?;
-    groups.resize_with(group_count, Vec::new);
+    // Flat group storage avoids hundreds of small heap allocations per worker.
+    let mut group_slots = Vec::new();
+    group_slots
+        .try_reserve_exact(group_count * CAP_LANES)
+        .map_err(|_| oom())?;
+    group_slots.resize(group_count * CAP_LANES, BandedCap::EMPTY);
+    let mut group_lens = Vec::new();
+    group_lens
+        .try_reserve_exact(group_count)
+        .map_err(|_| oom())?;
+    group_lens.resize(group_count, 0_u8);
+
+    let seam_group_count = rings.len().div_ceil(16);
+    let mut seam_slots = Vec::new();
+    seam_slots
+        .try_reserve_exact(seam_group_count * CAP_LANES)
+        .map_err(|_| oom())?;
+    seam_slots.resize(seam_group_count * CAP_LANES, BandedCap::EMPTY);
+    let mut seam_lens = Vec::new();
+    seam_lens
+        .try_reserve_exact(seam_group_count)
+        .map_err(|_| oom())?;
+    seam_lens.resize(seam_group_count, 0_u8);
+
     let empty = [0.0; PREPARE_BLOCK];
     let mut block = CapBlock {
         axis: [empty; 3],
@@ -1120,58 +1471,495 @@ fn add_cap_batch_with(
         .zip(radii.chunks(PREPARE_BLOCK))
         .enumerate()
     {
-        if !block.prepare(centers, radii, nside) {
+        if !block.prepare_fast(centers, radii, nside) {
             // Report the first invalid input in input order.
             for input in cap_inputs(centers, radii, start + index * PREPARE_BLOCK) {
                 let (axis, radius) = input?;
-                super::cover::add_cap_deltas(deltas, &scan_cap(axis, radius), resolution);
+                super::cover::add_cap_deltas_i32(deltas, &scan_cap(axis, radius), resolution);
             }
             continue;
         }
         for i in 0..radii.len() {
             let cap = block.cap(i);
-            // These caps avoid both poles and the longitude seam. Their widest
-            // crossing is asin(0.32), so t < 0.027. The first omitted asin term
-            // and its tail cost < 0.1 * 0.165^7 radians. The tangent guard from
-            // narrow_cap_bins is < 2.1e-6 radians (ring radial > 0.18 on a
-            // crossing), and kernel_longitude is off by < 1e-13 radians.
-            // Together these are < 1/2048 bin through resolution 7.
-            let compact = !cap.complement
-                && cap.radial >= 0.3
-                && cap.sine_radius <= 0.32 * cap.radial
-                && (cap.axis[0] <= 0.0
-                    || cap.axis[1].abs() > cap.sine_radius + CONTAINMENT_EPSILON);
-            if compact {
+            // Compact caps avoid the poles (sin_r <= 0.45 * radial, radial >= 0.25),
+            // keeping t <= 0.054 and total error < 4.2e-4 bins through resolution 8.
+            if !cap.complement && cap.radial >= 0.25 && cap.sine_radius <= 0.45 * cap.radial {
                 let (first, last) = (block.first_ring[i], block.last_ring[i]);
                 if first > last {
                     continue;
                 }
-                let band = first as usize - 1..last as usize;
-                let group = &mut groups[band.start / 4];
-                // Flush full groups immediately. Each latitude band retains at most
-                // one group regardless of how many timestamps are counted together.
-                if group.capacity() == 0 {
-                    group.try_reserve_exact(CAP_LANES).map_err(|_| oom())?;
-                }
-                group.push(BandedCap {
+                let first_ring = (first as usize - 1) as u16;
+                let end_ring = last as usize as u16;
+                let item = BandedCap {
                     axis: cap.axis,
                     radial: cap.radial,
                     squared_chord_radius: cap.squared_chord_radius,
                     longitude: cap.longitude,
                     effective_radius: block.radius[i],
-                    rings: band,
-                });
-                if group.len() == CAP_LANES {
-                    count_band(group, rings, deltas);
-                    group.clear();
+                    first_ring,
+                    end_ring,
+                };
+                let non_seam = cap.axis[0] <= 0.0 || cap.axis[1].abs() > cap.sine_radius + 1.0e-6;
+                if non_seam {
+                    let g = usize::from(first_ring) / 4;
+                    let len = usize::from(group_lens[g]);
+                    let base = g * CAP_LANES;
+                    group_slots[base + len] = item;
+                    if len + 1 == CAP_LANES {
+                        count_band(&group_slots[base..base + CAP_LANES], rings, deltas, 0);
+                        group_lens[g] = 0;
+                    } else {
+                        group_lens[g] = (len + 1) as u8;
+                    }
+                } else {
+                    let g = usize::from(first_ring) / 16;
+                    let len = usize::from(seam_lens[g]);
+                    let base = g * CAP_LANES;
+                    seam_slots[base + len] = item;
+                    if len + 1 == CAP_LANES {
+                        count_seam_band(&seam_slots[base..base + CAP_LANES], rings, deltas, 0);
+                        seam_lens[g] = 0;
+                    } else {
+                        seam_lens[g] = (len + 1) as u8;
+                    }
                 }
             } else {
-                super::cover::add_cap_deltas(deltas, &cap.with_exact_longitude(), resolution);
+                super::cover::add_cap_deltas_i32(
+                    deltas,
+                    &scan_cap(cap.axis, block.radius[i]),
+                    resolution,
+                );
             }
         }
     }
-    for group in groups.iter().filter(|group| !group.is_empty()) {
-        count_band(group, rings, deltas);
+    for (g, &len) in group_lens.iter().enumerate() {
+        if len != 0 {
+            let base = g * CAP_LANES;
+            count_band(
+                &group_slots[base..base + usize::from(len)],
+                rings,
+                deltas,
+                0,
+            );
+        }
+    }
+    for (g, &len) in seam_lens.iter().enumerate() {
+        if len != 0 {
+            let base = g * CAP_LANES;
+            count_seam_band(&seam_slots[base..base + usize::from(len)], rings, deltas, 0);
+        }
+    }
+    Ok(())
+}
+
+impl BandedChunk {
+    pub(super) fn with_bands(band_count: usize) -> Self {
+        Self {
+            non_seam: (0..band_count).map(|_| Vec::new()).collect(),
+            seam: (0..band_count).map(|_| Vec::new()).collect(),
+            fallback: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        for v in &mut self.non_seam {
+            v.clear();
+        }
+        for v in &mut self.seam {
+            v.clear();
+        }
+        self.fallback.clear();
+    }
+}
+
+/// Prepare a chunk of input caps into a reusable `BandedChunk` so each
+/// latitude band can accumulate into its own L2-resident delta slice with zero
+/// per-batch heap churn.
+pub(super) fn prepare_cap_chunk_to_bands(
+    centers: &[f64],
+    radii: &[f64],
+    start: usize,
+    resolution: u8,
+    band_rings: usize,
+    out: &mut BandedChunk,
+) -> NativeResult<()> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[cfg(has_avx512)]
+        if is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512dq")
+            && is_x86_feature_detected!("avx512vl")
+            && is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+        {
+            return unsafe {
+                prepare_cap_chunk_to_bands_avx512(
+                    centers, radii, start, resolution, band_rings, out,
+                )
+            };
+        }
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            return unsafe {
+                prepare_cap_chunk_to_bands_avx2_fma(
+                    centers, radii, start, resolution, band_rings, out,
+                )
+            };
+        }
+    }
+    prepare_cap_chunk_to_bands_inner(centers, radii, start, resolution, band_rings, out)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn prepare_cap_chunk_to_bands_avx2_fma(
+    centers: &[f64],
+    radii: &[f64],
+    start: usize,
+    resolution: u8,
+    band_rings: usize,
+    out: &mut BandedChunk,
+) -> NativeResult<()> {
+    prepare_cap_chunk_to_bands_inner(centers, radii, start, resolution, band_rings, out)
+}
+
+#[cfg(all(target_arch = "x86_64", has_avx512))]
+#[target_feature(enable = "avx512f,avx512dq,avx512vl,avx2,fma")]
+unsafe fn prepare_cap_chunk_to_bands_avx512(
+    centers: &[f64],
+    radii: &[f64],
+    start: usize,
+    resolution: u8,
+    band_rings: usize,
+    out: &mut BandedChunk,
+) -> NativeResult<()> {
+    prepare_cap_chunk_to_bands_inner(centers, radii, start, resolution, band_rings, out)
+}
+
+#[inline(always)]
+fn prepare_cap_chunk_to_bands_inner(
+    centers: &[f64],
+    radii: &[f64],
+    start: usize,
+    resolution: u8,
+    band_rings: usize,
+    out: &mut BandedChunk,
+) -> NativeResult<()> {
+    out.clear();
+    let nside = 1_u64 << resolution;
+    let ring_count = (4 * nside - 1) as usize;
+    let oom = || NativeError::out_of_memory(crate::error::COVERAGE_OUT_OF_MEMORY);
+
+    let empty = [0.0; PREPARE_BLOCK];
+    let mut block = CapBlock {
+        axis: [empty; 3],
+        radius: empty,
+        half_chord: empty,
+        half_complement_chord: empty,
+        radial: empty,
+        longitude: empty,
+        sine_radius: empty,
+        cosine_radius: empty,
+        minimum_z: empty,
+        maximum_z: empty,
+        first_ring: empty,
+        last_ring: empty,
+    };
+    for (index, (centers, radii)) in centers
+        .chunks(3 * PREPARE_BLOCK)
+        .zip(radii.chunks(PREPARE_BLOCK))
+        .enumerate()
+    {
+        if !block.prepare_fast(centers, radii, nside) {
+            for input in cap_inputs(centers, radii, start + index * PREPARE_BLOCK) {
+                let (axis, radius) = input?;
+                out.fallback.try_reserve(1).map_err(|_| oom())?;
+                out.fallback.push(scan_cap(axis, radius));
+            }
+            continue;
+        }
+        for i in 0..radii.len() {
+            let cap = block.cap(i);
+            if !cap.complement && cap.radial >= 0.25 && cap.sine_radius <= 0.45 * cap.radial {
+                let (first, last) = (block.first_ring[i], block.last_ring[i]);
+                if first > last {
+                    continue;
+                }
+                let first_ring = first as usize - 1;
+                let end_ring = last as usize;
+                let first_band = first_ring / band_rings;
+                let last_band = (end_ring - 1) / band_rings;
+                let non_seam_cap =
+                    cap.axis[0] <= 0.0 || cap.axis[1].abs() > cap.sine_radius + 1.0e-6;
+                let target = if non_seam_cap {
+                    &mut out.non_seam
+                } else {
+                    &mut out.seam
+                };
+                for (b, bucket) in target[first_band..=last_band].iter_mut().enumerate() {
+                    let band = first_band + b;
+                    let b_first = band * band_rings;
+                    let b_end = (b_first + band_rings).min(ring_count);
+                    bucket.try_reserve(1).map_err(|_| oom())?;
+                    bucket.push(BandedCap {
+                        axis: cap.axis,
+                        radial: cap.radial,
+                        squared_chord_radius: cap.squared_chord_radius,
+                        longitude: cap.longitude,
+                        effective_radius: block.radius[i],
+                        first_ring: first_ring.max(b_first) as u16,
+                        end_ring: end_ring.min(b_end) as u16,
+                    });
+                }
+            } else {
+                out.fallback.try_reserve(1).map_err(|_| oom())?;
+                out.fallback.push(scan_cap(cap.axis, block.radius[i]));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Accumulate all caps touching one disjoint latitude band into its L1/L2-hot
+/// `deltas` slice (indexed relative to `cell_offset`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn count_band_caps(
+    chunks: &[BandedChunk],
+    band: usize,
+    resolution: u8,
+    band_first_ring: usize,
+    band_end_ring: usize,
+    cell_offset: u64,
+    deltas: &mut [i32],
+) -> NativeResult<()> {
+    let rings = cached_scan_rings(resolution).expect("tiled resolution has cached rings");
+    #[cfg(target_arch = "x86_64")]
+    {
+        #[cfg(has_avx512)]
+        if is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512dq")
+            && is_x86_feature_detected!("avx512vl")
+            && is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("fma")
+        {
+            if resolution <= 7 {
+                return count_band_caps_with(
+                    chunks,
+                    band,
+                    resolution,
+                    rings,
+                    band_first_ring,
+                    band_end_ring,
+                    cell_offset,
+                    deltas,
+                    |g, r, d, o| unsafe { count_cap_band_avx512::<false, false>(g, r, d, o) },
+                    |g, r, d, o| unsafe { count_cap_band_avx512::<true, false>(g, r, d, o) },
+                );
+            } else {
+                return count_band_caps_with(
+                    chunks,
+                    band,
+                    resolution,
+                    rings,
+                    band_first_ring,
+                    band_end_ring,
+                    cell_offset,
+                    deltas,
+                    |g, r, d, o| unsafe { count_cap_band_avx512::<false, true>(g, r, d, o) },
+                    |g, r, d, o| unsafe { count_cap_band_avx512::<true, true>(g, r, d, o) },
+                );
+            }
+        }
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            if resolution <= 7 {
+                return count_band_caps_with(
+                    chunks,
+                    band,
+                    resolution,
+                    rings,
+                    band_first_ring,
+                    band_end_ring,
+                    cell_offset,
+                    deltas,
+                    |g, r, d, o| unsafe { count_cap_band_avx2_fma::<false, false>(g, r, d, o) },
+                    |g, r, d, o| unsafe { count_cap_band_avx2_fma::<true, false>(g, r, d, o) },
+                );
+            } else {
+                return count_band_caps_with(
+                    chunks,
+                    band,
+                    resolution,
+                    rings,
+                    band_first_ring,
+                    band_end_ring,
+                    cell_offset,
+                    deltas,
+                    |g, r, d, o| unsafe { count_cap_band_avx2_fma::<false, true>(g, r, d, o) },
+                    |g, r, d, o| unsafe { count_cap_band_avx2_fma::<true, true>(g, r, d, o) },
+                );
+            }
+        }
+        if is_x86_feature_detected!("avx2") {
+            if resolution <= 7 {
+                return count_band_caps_with(
+                    chunks,
+                    band,
+                    resolution,
+                    rings,
+                    band_first_ring,
+                    band_end_ring,
+                    cell_offset,
+                    deltas,
+                    |g, r, d, o| unsafe { count_cap_band_avx2::<false, false>(g, r, d, o) },
+                    |g, r, d, o| unsafe { count_cap_band_avx2::<true, false>(g, r, d, o) },
+                );
+            } else {
+                return count_band_caps_with(
+                    chunks,
+                    band,
+                    resolution,
+                    rings,
+                    band_first_ring,
+                    band_end_ring,
+                    cell_offset,
+                    deltas,
+                    |g, r, d, o| unsafe { count_cap_band_avx2::<false, true>(g, r, d, o) },
+                    |g, r, d, o| unsafe { count_cap_band_avx2::<true, true>(g, r, d, o) },
+                );
+            }
+        }
+    }
+    if resolution <= 7 {
+        count_band_caps_with(
+            chunks,
+            band,
+            resolution,
+            rings,
+            band_first_ring,
+            band_end_ring,
+            cell_offset,
+            deltas,
+            count_cap_band::<false, false>,
+            count_cap_band::<true, false>,
+        )
+    } else {
+        count_band_caps_with(
+            chunks,
+            band,
+            resolution,
+            rings,
+            band_first_ring,
+            band_end_ring,
+            cell_offset,
+            deltas,
+            count_cap_band::<false, true>,
+            count_cap_band::<true, true>,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn count_band_caps_with(
+    chunks: &[BandedChunk],
+    band: usize,
+    resolution: u8,
+    rings: &[ScanRing],
+    band_first_ring: usize,
+    band_end_ring: usize,
+    cell_offset: u64,
+    deltas: &mut [i32],
+    count_band: impl Fn(&[BandedCap], &[ScanRing], &mut [i32], u64),
+    count_seam_band: impl Fn(&[BandedCap], &[ScanRing], &mut [i32], u64),
+) -> NativeResult<()> {
+    let band_rings = band_end_ring - band_first_ring;
+    let group_count = band_rings.div_ceil(4);
+    let mut group_slots = vec![BandedCap::EMPTY; group_count * CAP_LANES];
+    let mut group_lens = vec![0_u8; group_count];
+    for chunk in chunks {
+        for &item in &chunk.non_seam[band] {
+            let g = (usize::from(item.first_ring) - band_first_ring) / 4;
+            let len = usize::from(group_lens[g]);
+            let base = g * CAP_LANES;
+            group_slots[base + len] = item;
+            if len + 1 == CAP_LANES {
+                count_band(
+                    &group_slots[base..base + CAP_LANES],
+                    rings,
+                    deltas,
+                    cell_offset,
+                );
+                group_lens[g] = 0;
+            } else {
+                group_lens[g] = (len + 1) as u8;
+            }
+        }
+    }
+    for (g, &len) in group_lens.iter().enumerate() {
+        if len != 0 {
+            let base = g * CAP_LANES;
+            count_band(
+                &group_slots[base..base + usize::from(len)],
+                rings,
+                deltas,
+                cell_offset,
+            );
+        }
+    }
+
+    let seam_group_count = band_rings.div_ceil(16);
+    let mut seam_slots = vec![BandedCap::EMPTY; seam_group_count * CAP_LANES];
+    let mut seam_lens = vec![0_u8; seam_group_count];
+    for chunk in chunks {
+        for &item in &chunk.seam[band] {
+            let g = (usize::from(item.first_ring) - band_first_ring) / 16;
+            let len = usize::from(seam_lens[g]);
+            let base = g * CAP_LANES;
+            seam_slots[base + len] = item;
+            if len + 1 == CAP_LANES {
+                count_seam_band(
+                    &seam_slots[base..base + CAP_LANES],
+                    rings,
+                    deltas,
+                    cell_offset,
+                );
+                seam_lens[g] = 0;
+            } else {
+                seam_lens[g] = (len + 1) as u8;
+            }
+        }
+    }
+    for (g, &len) in seam_lens.iter().enumerate() {
+        if len != 0 {
+            let base = g * CAP_LANES;
+            count_seam_band(
+                &seam_slots[base..base + usize::from(len)],
+                rings,
+                deltas,
+                cell_offset,
+            );
+        }
+    }
+
+    let nside = 1_u64 << resolution;
+    let first_1 = band_first_ring as u64 + 1;
+    let last_1 = band_end_ring as u64;
+    let band_len = deltas.len() - 1;
+    for chunk in chunks {
+        for cap in &chunk.fallback {
+            if cap.full_sphere {
+                deltas[0] += 1;
+                deltas[band_len] -= 1;
+                continue;
+            }
+            let (cap_first, cap_last) = cap_ring_range(nside, cap.minimum_z, cap.maximum_z);
+            let lo = cap_first.max(first_1);
+            let hi = cap_last.min(last_1);
+            if lo <= hi {
+                visit_cap_ranges_in_rings(cap, resolution, lo, hi, |range| {
+                    deltas[(range.start - cell_offset) as usize] += 1;
+                    deltas[(range.end - cell_offset) as usize] -= 1;
+                });
+            }
+        }
     }
     Ok(())
 }
@@ -1225,14 +2013,6 @@ fn kernel_longitude(x: f64, y: f64) -> f64 {
         angle = TAU - angle;
     }
     angle
-}
-
-impl Cap {
-    fn with_exact_longitude(&self) -> Cap {
-        let mut cap = *self;
-        cap.longitude = exact_longitude(cap.axis);
-        cap
-    }
 }
 
 pub(super) fn visit_cap_ranges_in_rings(
@@ -2485,6 +3265,10 @@ impl Quad {
         if cover_short_quad(self, resolution, cells)? {
             return Ok(());
         }
+        self.cover_general_centers(resolution, cells)
+    }
+
+    fn cover_general_centers(&self, resolution: u8, cells: &mut Vec<u64>) -> NativeResult<()> {
         cover_centers(
             &self.vertices[..self.len],
             &self.edge_normals[..self.len],
@@ -2514,7 +3298,11 @@ fn max_short_quad_ratio(resolution: u8) -> f64 {
 
 /// Over a short longitude interval, bound each edge plane by two straight
 /// lines. Emit the certain interior as a run and test only its fringe.
-fn cover_short_quad(quad: &Quad, resolution: u8, cells: &mut Vec<u64>) -> NativeResult<bool> {
+fn scan_short_quad(
+    quad: &Quad,
+    resolution: u8,
+    mut emit: impl FnMut(&Ring, u32, u32, u32, u32) -> NativeResult<()>,
+) -> NativeResult<bool> {
     const MIN_RADIAL: f64 = 1.0 / 32.0;
     if quad.len != 4 || resolution > MAX_CACHED_SCAN_RING_RESOLUTION {
         return Ok(false);
@@ -2539,8 +3327,12 @@ fn cover_short_quad(quad: &Quad, resolution: u8, cells: &mut Vec<u64>) -> Native
     if nearest < MIN_RADIAL || transverse > max_short_quad_ratio(resolution) * nearest {
         return Ok(false);
     }
-    let half_width = transverse / nearest + SCAN_TOLERANCE / MIN_RADIAL + 128.0 * f64::EPSILON;
-    let origin = y.atan2(x).rem_euclid(TAU);
+    // kernel_longitude is within 1e-13 radians of atan2; include that margin in
+    // both the longitude envelope and the linear plane error bound below.
+    const ORIGIN_ERROR: f64 = 2.0e-13;
+    let half_width =
+        transverse / nearest + SCAN_TOLERANCE / MIN_RADIAL + ORIGIN_ERROR + 128.0 * f64::EPSILON;
+    let origin = kernel_longitude(x, y);
     let west = origin - half_width;
     let east = origin + half_width;
     if west <= 0.0 || east >= TAU {
@@ -2563,6 +3355,7 @@ fn cover_short_quad(quad: &Quad, resolution: u8, cells: &mut Vec<u64>) -> Native
         let square = half_width * half_width;
         let plane_error = square
             * (a.abs() * 0.25 + b.abs() * half_width * (1.0 / 24.0 + square / 120.0))
+            + (a.abs() + b.abs()) * ORIGIN_ERROR
             + (CONTAINMENT_EPSILON + 128.0 * f64::EPSILON) / MIN_RADIAL;
         let a = a * (1.0 - square / 4.0);
         let b = b * (1.0 - square / 8.0);
@@ -2576,11 +3369,9 @@ fn cover_short_quad(quad: &Quad, resolution: u8, cells: &mut Vec<u64>) -> Native
         };
         let Some(edge) = edge else { return Ok(false) };
         let inverse = b.recip();
-        *edge = (
-            origin - a * inverse,
-            -nz * inverse,
-            plane_error * inverse.abs(),
-        );
+        let intercept = origin - a * inverse;
+        let error = plane_error * inverse.abs();
+        *edge = (intercept - error, intercept + error, -nz * inverse);
     }
 
     let Some(table) = cached_scan_rings(resolution) else {
@@ -2606,80 +3397,107 @@ fn cover_short_quad(quad: &Quad, resolution: u8, cells: &mut Vec<u64>) -> Native
     }
     let max = |a, b| if a > b { a } else { b };
     let min = |a, b| if a < b { a } else { b };
+    let [(w1_lo, w1_hi, w1_s), (w2_lo, w2_hi, w2_s)] = lower;
+    let [(e1_lo, e1_hi, e1_s), (e2_lo, e2_hi, e2_s)] = upper;
     for scan in rings {
         let ring = &scan.ring;
-        let tangent = ring.z * scan.inverse_radial;
-        let bounds = |(intercept, slope, error): (f64, f64, f64)| {
-            let crossing = intercept + slope * tangent;
-            (crossing - error, crossing + error)
-        };
-        let [w1, w2] = lower.map(bounds);
-        let [e1, e2] = upper.map(bounds);
-        let outer_west = max(west, max(w1.0, w2.0));
-        let outer_east = min(east, min(e1.1, e2.1));
+        let t = scan.tangent;
+        let w1_t = w1_s * t;
+        let w2_t = w2_s * t;
+        let e1_t = e1_s * t;
+        let e2_t = e2_s * t;
+        let outer_west = max(west, max(w1_lo + w1_t, w2_lo + w2_t));
+        let outer_east = min(east, min(e1_hi + e1_t, e2_hi + e2_t));
         if outer_west >= outer_east {
             continue;
         }
         // Both linear bounds have a strict rounding margin. The index just
         // after each bound yields a half-open range, also on shifted rings.
-        let after = |longitude: f64| {
-            ((longitude * scan.offsets_per_radian + (1.0 - ring.shift)) as u32)
-                .min(ring.cells as u32)
-        };
+        let opr = scan.offsets_per_radian;
+        let shift = scan.one_minus_shift;
+        let cells = ring.cells as u32;
+        let after = |longitude: f64| ((longitude * opr + shift) as u32).min(cells);
         let first = after(outer_west);
         let end = after(outer_east);
-        let inner_first = after(max(west, max(w1.1, w2.1))).min(end);
-        let inner_end = after(min(east, min(e1.0, e2.0))).max(inner_first);
-        let needed = (end - first) as usize + RUN_BLOCK;
-        if cells.capacity() - cells.len() < needed {
-            cells
-                .try_reserve(needed)
-                .map_err(|_| NativeError::out_of_memory(crate::error::COVERAGE_OUT_OF_MEMORY))?;
-        }
-        let fringe = |offsets: Range<u32>, cells: &mut Vec<u64>| {
-            let directions = ring_directions(ring);
-            for offset in offsets {
-                let (s, c) = directions.map_or_else(
-                    || ring.longitude_sin_cos(u64::from(offset)),
-                    |d| d[offset as usize],
-                );
-                // Keep the candidate only if it is inside, without a branch
-                // on a test that goes either way.
-                let inside = quad_contains(quad, ring.radial * c, ring.radial * s, ring.z);
-                let length = cells.len();
-                cells.spare_capacity_mut()[0].write(ring.start + u64::from(offset));
-                // SAFETY: the reservation covers every fringe cell, and the
-                // slot past the length was just initialized.
-                unsafe { cells.set_len(length + usize::from(inside)) };
-            }
-        };
-        // Most rings have no fringe; skip the call and its register spills.
-        if first < inner_first {
-            fringe(first..inner_first, cells);
-        }
-        let run = (inner_end - inner_first) as usize;
-        let run_start = ring.start + u64::from(inner_first);
-        if run <= RUN_BLOCK {
-            // A swath crosses a ring in a few cells. Write a whole block and
-            // keep the run, instead of a loop whose length mispredicts.
-            let length = cells.len();
-            for (offset, slot) in cells.spare_capacity_mut()[..RUN_BLOCK]
-                .iter_mut()
-                .enumerate()
-            {
-                slot.write(run_start + offset as u64);
-            }
-            // SAFETY: the reservation above left at least RUN_BLOCK spare
-            // slots, and the first `run` of them were just initialized.
-            unsafe { cells.set_len(length + run) };
-        } else {
-            cells.extend(run_start..run_start + run as u64);
-        }
-        if inner_end < end {
-            fringe(inner_end..end, cells);
-        }
+        let inner_first = after(max(west, max(w1_hi + w1_t, w2_hi + w2_t))).min(end);
+        let inner_end = after(min(east, min(e1_lo + e1_t, e2_lo + e2_t))).max(inner_first);
+        emit(ring, first, inner_first, inner_end, end)?;
     }
     Ok(true)
+}
+
+fn cover_short_quad(quad: &Quad, resolution: u8, cells: &mut Vec<u64>) -> NativeResult<bool> {
+    scan_short_quad(
+        quad,
+        resolution,
+        |ring, first, inner_first, inner_end, end| {
+            let needed = (end - first) as usize + RUN_BLOCK;
+            if cells.capacity() - cells.len() < needed {
+                cells.try_reserve(needed).map_err(|_| {
+                    NativeError::out_of_memory(crate::error::COVERAGE_OUT_OF_MEMORY)
+                })?;
+            }
+            let has_fringe = first < inner_first || inner_end < end;
+            let directions = if has_fringe {
+                ring_directions(ring)
+            } else {
+                None
+            };
+            let fringe = |offsets: Range<u32>, cells: &mut Vec<u64>| {
+                if let Some(d) = directions {
+                    for offset in offsets {
+                        let (s, c) = d[offset as usize];
+                        let inside = quad_contains(quad, ring.radial * c, ring.radial * s, ring.z);
+                        let length = cells.len();
+                        cells.spare_capacity_mut()[0].write(ring.start + u64::from(offset));
+                        // SAFETY: the reservation covers every fringe cell, and the
+                        // slot past the length was just initialized.
+                        unsafe { cells.set_len(length + usize::from(inside)) };
+                    }
+                } else {
+                    for offset in offsets {
+                        let (s, c) = ring.longitude_sin_cos(u64::from(offset));
+                        let inside = quad_contains(quad, ring.radial * c, ring.radial * s, ring.z);
+                        let length = cells.len();
+                        cells.spare_capacity_mut()[0].write(ring.start + u64::from(offset));
+                        // SAFETY: the reservation covers every fringe cell, and the
+                        // slot past the length was just initialized.
+                        unsafe { cells.set_len(length + usize::from(inside)) };
+                    }
+                }
+            };
+            // Most rings have no fringe; skip the call and its register spills.
+            if first < inner_first {
+                fringe(first..inner_first, cells);
+            }
+            let run = (inner_end - inner_first) as usize;
+            let run_start = ring.start + u64::from(inner_first);
+            let length = cells.len();
+            if run <= RUN_BLOCK {
+                // A swath crosses a ring in a few cells. Write a whole block and
+                // keep the run, instead of a loop whose length mispredicts.
+                for (offset, slot) in cells.spare_capacity_mut()[..RUN_BLOCK]
+                    .iter_mut()
+                    .enumerate()
+                {
+                    slot.write(run_start + offset as u64);
+                }
+                // SAFETY: the reservation above left at least RUN_BLOCK spare
+                // slots, and the first `run` of them were just initialized.
+                unsafe { cells.set_len(length + run) };
+            } else {
+                for (offset, slot) in cells.spare_capacity_mut()[..run].iter_mut().enumerate() {
+                    slot.write(run_start + offset as u64);
+                }
+                // SAFETY: `needed >= end - first >= run` slots were reserved above.
+                unsafe { cells.set_len(length + run) };
+            }
+            if inner_end < end {
+                fringe(inner_end..end, cells);
+            }
+            Ok(())
+        },
+    )
 }
 
 impl PreparedFootprint {
@@ -2816,18 +3634,87 @@ pub(super) fn cover_sweep_segment(
     resolution: u8,
     cells: &mut Vec<u64>,
 ) -> NativeResult<()> {
+    if let Some(quad) = convex_sweep_quad(vertices) {
+        return quad.cover(resolution, cells);
+    }
+    prepare_sweep_footprint(vertices, index)?.cover(resolution, cells)
+}
+
+fn convex_sweep_quad(vertices: [Vec3; 4]) -> Option<Quad> {
     let mut oriented = vertices;
     if let Some((edge_normals, wide_turns)) = crate::geometry::convex_quad_edges(&mut oriented) {
         if wide_turns || convex_path_is_exact(&oriented, &edge_normals) {
-            return Quad {
+            return Some(Quad {
                 vertices: oriented,
                 edge_normals,
                 len: 4,
-            }
-            .cover(resolution, cells);
+            });
         }
     }
-    prepare_sweep_footprint(vertices, index)?.cover(resolution, cells)
+    None
+}
+
+/// Send the certain interior of a swath ring straight to the reducer. Only
+/// the small uncertain fringes need individual containment tests.
+pub(super) fn visit_sweep_segment_runs(
+    vertices: [Vec3; 4],
+    index: usize,
+    resolution: u8,
+    scratch: &mut Vec<u64>,
+    mut visit: impl FnMut(Range<u64>) -> NativeResult<()>,
+) -> NativeResult<()> {
+    scratch.clear();
+    if let Some(quad) = convex_sweep_quad(vertices) {
+        let handled = scan_short_quad(
+            &quad,
+            resolution,
+            |ring, first, inner_first, inner_end, end| {
+                if first == inner_first && inner_end == end {
+                    if first < end {
+                        visit(ring.start + u64::from(first)..ring.start + u64::from(end))?;
+                    }
+                    return Ok(());
+                }
+                let directions = ring_directions(ring);
+                let inside = |i| {
+                    let (s, c) = directions
+                        .map_or_else(|| ring.longitude_sin_cos(u64::from(i)), |d| d[i as usize]);
+                    quad_contains(&quad, ring.radial * c, ring.radial * s, ring.z)
+                };
+                let mut start = first;
+                for i in first..inner_first {
+                    if !inside(i) {
+                        if start < i {
+                            visit(ring.start + u64::from(start)..ring.start + u64::from(i))?;
+                        }
+                        start = i + 1;
+                    }
+                }
+                for i in inner_end..end {
+                    if !inside(i) {
+                        if start < i {
+                            visit(ring.start + u64::from(start)..ring.start + u64::from(i))?;
+                        }
+                        start = i + 1;
+                    }
+                }
+                if start < end {
+                    visit(ring.start + u64::from(start)..ring.start + u64::from(end))?;
+                }
+                Ok(())
+            },
+        )?;
+        if handled {
+            return Ok(());
+        }
+        quad.cover_general_centers(resolution, scratch)?;
+    } else {
+        prepare_sweep_footprint(vertices, index)?.cover(resolution, scratch)?;
+    }
+    for run in scratch.chunk_by(|a, b| *b == *a + 1) {
+        visit(run[0]..run[0] + run.len() as u64)?;
+    }
+    Ok(())
 }
 
 pub(super) fn prepare_sweep_footprint(
@@ -3035,38 +3922,46 @@ mod tests {
 
     #[test]
     fn banded_cap_counts_match_scalar_counts_at_cell_centers() {
-        // The banded path rounds each crossing to 1/1024 bin and only
-        // takes the exact ring scan within half of that of a cell center.
-        // Put cap edges on cell centers and just either side of the rounding
-        // cutoff, then compare every count with the scalar path.
+        // The banded path rounds each crossing to 1/1024 bin and takes the
+        // exact ring scan within 1.5/1024 bin of a cell center. Put cap edges
+        // on cell centers and just either side of the rounding cutoff across
+        // both non-seam and seam-crossing caps through resolution 8.
         let mut seed = 0x0bad_5eed_u64;
-        for resolution in 0..=7 {
+        for resolution in 0..=8 {
             let cell_count = raw_cell_count(resolution);
             let bin = TAU / (4 << resolution) as f64 / 1024.0;
             let (mut centers, mut radii) = (Vec::new(), Vec::new());
             while radii.len() < 8192 {
                 let point = center((uniform(&mut seed) * cell_count as f64) as u64, resolution);
-                if point[2].abs() > 0.8 {
+                if point[2].abs() > 0.94 {
                     continue;
                 }
                 let longitude = point[1].atan2(point[0]).to_degrees();
                 let latitude = point[2].asin().to_degrees();
-                let axis = lonlat(
-                    longitude + 14.0 * (uniform(&mut seed) - 0.5),
-                    latitude + 14.0 * (uniform(&mut seed) - 0.5),
-                );
+                // Sample both general caps and explicit seam-crossing caps.
+                let axis = if radii.len() % 5 == 0 {
+                    lonlat(
+                        6.0 * (uniform(&mut seed) - 0.5),
+                        latitude + 8.0 * (uniform(&mut seed) - 0.5),
+                    )
+                } else {
+                    lonlat(
+                        longitude + 14.0 * (uniform(&mut seed) - 0.5),
+                        latitude + 14.0 * (uniform(&mut seed) - 0.5),
+                    )
+                };
                 let chord = norm(std::array::from_fn(|k| axis[k] - point[k]));
                 let distance = 2.0 * (0.5 * chord).asin() - CONTAINMENT_EPSILON;
                 if distance < 0.01 {
                     continue;
                 }
-                for offset in [0.0, 1e-13, -1e-13, 0.4, -0.4, 0.6, -0.6, 1.5, -1.5] {
+                for offset in [0.0, 1e-13, -1e-13, 0.4, -0.4, 1.4, -1.4, 2.0, -2.0] {
                     centers.extend(axis);
                     radii.push(distance + offset * bin);
                 }
             }
             let cells = cell_count as usize + 1;
-            let mut banded = vec![0_i64; cells];
+            let mut banded = vec![0_i32; cells];
             super::add_cap_batch(&centers, &radii, 0, resolution, &mut banded).unwrap();
             let mut scalar = vec![0_i64; cells];
             for input in super::cap_inputs(&centers, &radii, 0) {
@@ -3074,16 +3969,21 @@ mod tests {
                 let cap = super::scan_cap(axis, radius);
                 crate::ring::cover::add_cap_deltas(&mut scalar, &cap, resolution);
             }
-            let counts = |deltas: Vec<i64>| {
-                deltas
-                    .into_iter()
-                    .scan(0, |sum, delta| {
-                        *sum += delta;
-                        Some(*sum)
-                    })
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(counts(banded), counts(scalar), "resolution {resolution}");
+            let banded_counts = banded
+                .into_iter()
+                .scan(0_i64, |sum, delta| {
+                    *sum += i64::from(delta);
+                    Some(*sum)
+                })
+                .collect::<Vec<_>>();
+            let scalar_counts = scalar
+                .into_iter()
+                .scan(0_i64, |sum, delta| {
+                    *sum += delta;
+                    Some(*sum)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(banded_counts, scalar_counts, "resolution {resolution}");
         }
     }
 
@@ -3543,6 +4443,13 @@ mod tests {
                     .unwrap();
                 let mut actual = Vec::new();
                 super::cover_sweep_segment(vertices, 0, 7, &mut actual).unwrap();
+                assert_eq!(actual, expected);
+                actual.clear();
+                super::visit_sweep_segment_runs(vertices, 0, 7, &mut Vec::new(), |run| {
+                    actual.extend(run);
+                    Ok(())
+                })
+                .unwrap();
                 assert_eq!(actual, expected);
             }
         }

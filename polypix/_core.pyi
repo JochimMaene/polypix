@@ -17,6 +17,7 @@ __all__ = [
     "_cover_cap",
     "_cover_sweep",
     "_revisit_stats",
+    "_revisit_sweep",
     "_sum_coverage_per_cell",
     "_validate_coverage",
     "_prepare_polygon",
@@ -82,6 +83,19 @@ def _revisit_stats(
     offset_arrays: list[npt.NDArray[np.uint64]],
     resolution: int,
     minimum_sources: int,
+) -> tuple[
+    npt.NDArray[np.uint64],
+    npt.NDArray[np.uint64],
+    npt.NDArray[np.uint64],
+    npt.NDArray[np.uint64],
+    npt.NDArray[np.uint64],
+    npt.NDArray[np.uint64],
+]: ...
+def _revisit_sweep(
+    left_edge_xyz: npt.NDArray[np.float64],
+    right_edge_xyz: npt.NDArray[np.float64],
+    resolution: int,
+    threads: int | None = None,
 ) -> tuple[
     npt.NDArray[np.uint64],
     npt.NDArray[np.uint64],

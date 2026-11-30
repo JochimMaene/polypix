@@ -143,6 +143,40 @@ site_cells = px.cell_at(station_xyz, resolution=12)
 mean_visible = analyze(resolution=12, candidate_cells=site_cells).mean_visible
 ```
 
+## Repeated design evaluations
+
+Parse each catalogue once. For designs that share the same orbits and time
+samples, propagate once and reuse the Earth-fixed positions across elevation
+masks, ground sites, or satellite selections.
+
+```python
+import math
+import astroz
+from examples.communication_constellation import TLE_PATH, analyze, propagate_positions
+
+catalogue = astroz.Constellation(str(TLE_PATH))
+positions = propagate_positions(catalogue)
+for elevation_deg in (20, 25, 30):
+    result = analyze(
+        positions_km=positions,
+        minimum_elevation_rad=math.radians(elevation_deg),
+        minimum_visible=4,
+    )
+    print(elevation_deg, result.available_fraction.mean(), result.longest_outage_samples.max())
+```
+
+The first statistic is the mean fraction of sampled timestamps with at least
+four visible satellites, averaged over equal-area cells. The second is the
+longest consecutive run of below-threshold samples at any cell, including
+runs at either end of the window. A one-minute cadence gives a sampled outage
+measure. Exact rise and set times require a different calculation.
+
+Changing the orbit elements, start time, or sample times requires new positions.
+`propagate_positions` accepts a parsed catalogue, an array of offsets in minutes,
+and a `start_time`. Use `positions[:, indices, :]` to evaluate a subset of satellites
+already propagated on that same timeline. Pass `workers=1` when parallelizing
+coverage evaluations across designs.
+
 ## Run the example
 
 ```bash

@@ -27,6 +27,7 @@ from ._core import (
     _neighbors,
     _prepare_polygon,
     _revisit_stats,
+    _revisit_sweep,
     _sum_coverage_per_cell,
     _validate_coverage,
 )
@@ -429,8 +430,8 @@ _REVISIT_FIELDS = (
 class RevisitStats:
     """Per-cell revisit statistics on one thresholded axis.
 
-    :func:`revisit` produces these; direct construction raises
-    :exc:`TypeError`. Every field describes the same thresholded,
+    :func:`revisit` and :func:`revisit_sweep` produce these results.
+    Direct construction raises :exc:`TypeError`. Every field describes the same thresholded,
     source-unioned coverage of a cell, so they can be combined freely.
     Gaps and window bounds are measured in segments, not seconds, because a
     Coverage carries no clock.
@@ -1879,6 +1880,40 @@ def revisit(
     )
 
 
+def revisit_sweep(
+    left_edge_xyz: npt.ArrayLike,
+    right_edge_xyz: npt.ArrayLike,
+    *,
+    resolution: int,
+    threads: int | None = None,
+) -> RevisitStats:
+    """Summarize visits from aligned, center-sampled swaths.
+
+    Supply matching Cartesian edge arrays shaped ``(samples, sources, 3)``,
+    or ``(samples, 3)`` for one source. Every pair of consecutive samples
+    defines one sweep interval for each source, as in :func:`cover_sweep`.
+    A cell is visited when any source covers its center. Consecutive covered
+    intervals form one visit, including handoffs between sources.
+
+    Returns the same :class:`RevisitStats` as covering each source separately
+    and calling :func:`revisit` with its default threshold. Only a block of
+    intermediate footprints is retained at a time. Pass ``threads=1`` to run
+    on the calling thread when evaluating many constellations concurrently.
+    """
+    resolved = _as_resolution(resolution)
+    left = _as_float_array(left_edge_xyz, "left_edge_xyz")
+    right = _as_float_array(right_edge_xyz, "right_edge_xyz")
+    if left.shape != right.shape or left.ndim not in (2, 3) or left.shape[-1] != 3:
+        raise ValueError(
+            "Edges must have matching shape (samples, 3) or (samples, sources, 3)."
+        )
+    if left.ndim == 2:
+        left, right = left[:, None, :], right[:, None, :]
+    return RevisitStats._from_native(
+        _revisit_sweep(left, right, resolved, _as_threads(threads))
+    )
+
+
 def cell_centers(
     cells: CellsLike,
     *,
@@ -2092,4 +2127,5 @@ __all__ = [
     "cover_polygon",
     "cover_sweep",
     "revisit",
+    "revisit_sweep",
 ]

@@ -47,6 +47,7 @@
    Count
    Sum
    revisit
+   revisit_sweep
 ```
 
 ### Results
@@ -100,6 +101,8 @@
 .. autoclass:: Sum
 
 .. autofunction:: revisit
+
+.. autofunction:: revisit_sweep
 ```
 
 ## Results

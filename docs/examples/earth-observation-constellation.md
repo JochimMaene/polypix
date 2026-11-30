@@ -108,6 +108,41 @@ cell and never building the individual overflights. It counts in bins, not
 seconds, so we convert to hours ourselves.
 
 
+## Repeated design evaluations
+
+For an optimizer scoring simultaneous swaths, pass both time-major edge arrays
+directly to `revisit_sweep()`. It accumulates visits in bounded blocks and
+returns the same six per-cell statistics as the case study. This avoids
+retaining a cell ID for every footprint hit over the entire campaign.
+
+```python
+import numpy as np
+import polypix as px
+from examples.earth_observation_constellation import ground_swath
+
+times_min = np.arange(14 * 24 * 60 + 1, dtype=float)
+left, right = ground_swath(times_min)
+stats = px.revisit_sweep(left, right, resolution=9)
+covered_fraction = len(stats) / px.cell_count(9)
+revisited = stats.visit_counts > 1
+if revisited.any():
+    worst_complete_gap_hours = stats.gap_steps_max[revisited].max() / 60
+```
+
+The division by 60 uses the one-minute intervals above. Include covered
+fraction in a design score because a cell with zero or one visit contributes
+no complete gap. Use `threads=1` when an outer optimizer runs candidates
+concurrently. For an optimizer that **only selects among fixed spacecraft**,
+another option is to compute each spacecraft's `Coverage` once, then pass
+the selected objects to `revisit()` for each design. This reuses all footprint
+geometry at the cost of keeping the individual hit arrays.
+
+From the checkout, run
+`pixi run -e docs python -m benchmarks.constellation_optimization` to compare
+both calculation paths at resolutions 7, 8, and 9. The benchmark verifies all
+six result arrays, reports warm median times with reused edges and with fresh
+propagation, and measures peak process memory separately for each path.
+
 ## Run the example
 
 ```bash

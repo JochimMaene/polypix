@@ -109,7 +109,13 @@ def service_caps(
     minimum_elevation_rad: float,
 ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
     """Return ground-service cap centers and altitude-dependent radii."""
-    orbit_radii_km = np.sqrt(np.einsum("ij,ij->i", positions_km, positions_km))
+    positions = np.asarray(positions_km)
+    if positions.dtype.kind not in "iuf":
+        raise TypeError("positions_km must contain real numbers.")
+    positions = np.asarray(positions, dtype=np.float64)
+    orbit_radii_km = np.sqrt(np.einsum("ij,ij->i", positions, positions))
+    if not np.all(orbit_radii_km >= body_radius_km):
+        raise ValueError("Satellite positions must lie at or above body_radius_km.")
     radii = (
         np.arccos(
             np.clip(
@@ -121,7 +127,7 @@ def service_caps(
         - minimum_elevation_rad
     )
     # Polypix ignores the length of a cap center, so the positions serve as is.
-    return positions_km, radii
+    return positions, radii
 
 
 # --8<-- [end:service-caps]
